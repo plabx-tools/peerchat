@@ -1,0 +1,43 @@
+[versions]
+agp = "9.5.3"
+kotlin = "2.5.0"
+compose_bom = "2026.12.00"
+core = "1.19.1"
+activity = "1.13.1"
+lifecycle = "2.11.1"
+coroutines = "1.11.0"
+serialization_json = "1.13.0"
+camera = "1.7.0"
+zxing = "3.6.0"
+matrix_sdk = "2026.12.22"
+junit = "4.13.2"
+paparazzi = "2.0.0-alpha06"
+jna = "5.19.1"
+
+[libraries]
+compose_bom = { module = "androidx.compose:compose-bom", version.ref = "compose_bom" }
+compose_ui = { module = "androidx.compose.ui:ui" }
+compose_ui_tooling_preview = { module = "androidx.compose.ui:ui-tooling-preview" }
+compose_ui_tooling = { module = "androidx.compose.ui:ui-tooling" }
+compose_material3 = { module = "androidx.compose.material3:material3" }
+compose_material_icons = { module = "androidx.compose.material:material-icons-extended" }
+core_ktx = { module = "androidx.core:core-ktx", version.ref = "core" }
+activity_compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
+lifecycle_viewmodel_compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+lifecycle_runtime_compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+coroutines_android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+coroutines_test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+serialization_json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization_json" }
+camera_camera2 = { module = "androidx.camera:camera-camera2", version.ref = "camera" }
+camera_lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camera" }
+camera_view = { module = "androidx.camera:camera-view", version.ref = "camera" }
+zxing_core = { module = "com.google.zxing:core", version.ref = "zxing" }
+matrix_sdk = { module = "org.matrix.rustcomponents:sdk-android", version.ref = "matrix_sdk" }
+jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
+junit = { module = "junit:junit", version.ref = "junit" }
+
+[plugins]
+android_application = { id = "com.android.application", version.ref = "agp" }
+kotlin_compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+kotlin_serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+paparazzi = { id = "app.cash.paparazzi", version.ref = "paparazzi" }

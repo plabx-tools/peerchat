@@ -1,0 +1,29 @@
+package social.peerthings.chat.ui
+
+import social.peerthings.chat.core.links.PeerChatLink
+
+/** Every screen in the app. The app keeps a simple back stack of these. */
+sealed interface Screen {
+    // Before signing in
+    data object Welcome : Screen
+    data object ScanInvite : Screen
+    data class Join(val invite: PeerChatLink.Join) : Screen
+    data class Restore(val card: PeerChatLink.Card?) : Screen
+    data object ScanCard : Screen
+
+    // Signed in
+    data object Home : Screen
+    data object NotificationsOptIn : Screen
+    data class Chat(val roomId: String) : Screen
+    data class Person(val userId: String) : Screen
+    data object MyCode : Screen
+    data object ScanPerson : Screen
+    data object Invite : Screen
+    data object NewGroup : Screen
+    data object SafetyPhrase : Screen
+    data object SafetyCard : Screen
+    data object Devices : Screen
+    data object Blocked : Screen
+}
+
+enum class Tab(val label: String) { Chats("Chats"), People("People"), Settings("Settings") }

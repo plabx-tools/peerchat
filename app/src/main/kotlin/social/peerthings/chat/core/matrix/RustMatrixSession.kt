@@ -1,0 +1,393 @@
+package social.peerthings.chat.core.matrix
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.matrix.rustcomponents.sdk.Client
+import org.matrix.rustcomponents.sdk.CreateRoomParameters
+import org.matrix.rustcomponents.sdk.EnableRecoveryProgress
+import org.matrix.rustcomponents.sdk.EnableRecoveryProgressListener
+import org.matrix.rustcomponents.sdk.LatestEventValue
+import org.matrix.rustcomponents.sdk.MediaSource
+import org.matrix.rustcomponents.sdk.Membership
+import org.matrix.rustcomponents.sdk.MembershipState
+import org.matrix.rustcomponents.sdk.RecoveryState
+import org.matrix.rustcomponents.sdk.Room
+import org.matrix.rustcomponents.sdk.RoomListEntriesDynamicFilterKind
+import org.matrix.rustcomponents.sdk.RoomListEntriesListener
+import org.matrix.rustcomponents.sdk.RoomListEntriesUpdate
+import org.matrix.rustcomponents.sdk.RoomListEntriesWithDynamicAdaptersResult
+import org.matrix.rustcomponents.sdk.RoomPreset
+import org.matrix.rustcomponents.sdk.RoomVisibility
+import org.matrix.rustcomponents.sdk.SecretStorageKey
+import org.matrix.rustcomponents.sdk.SyncService
+import org.matrix.rustcomponents.sdk.TaskHandle
+import social.peerthings.chat.core.auth.InteractiveAuth
+import social.peerthings.chat.core.auth.SafetyPhrase
+import social.peerthings.chat.core.links.PeerChatLink
+import social.peerthings.chat.core.model.ChatSummary
+import social.peerthings.chat.core.model.Device
+import social.peerthings.chat.core.model.MyProfile
+import social.peerthings.chat.core.model.Person
+import social.peerthings.chat.core.net.MatrixHttp
+import social.peerthings.chat.core.net.str
+import java.net.URLEncoder
+
+/**
+ * A signed-in account on matrix-rust-sdk. Sync, rooms, encryption and key backup come from the SDK; a few things it
+ * doesn't cover (the Synapse admin API, devices, password change) go through [MatrixHttp].
+ */
+class RustMatrixSession(
+    private val client: Client,
+    private val callbacks: Callbacks,
+) : MatrixSession {
+
+    /** How the session tells the account layer about changes it has to store, or that it has ended. */
+    interface Callbacks {
+        fun passwordChanged(newPassword: String)
+        fun currentPassword(): String
+        fun ended()
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override val myUserId: String = client.userId()
+    override val serverName: String = client.userIdServerName()
+
+    private val _chats = MutableStateFlow<List<ChatSummary>>(emptyList())
+    override val chats: StateFlow<List<ChatSummary>> = _chats
+
+    private val _profile = MutableStateFlow(MyProfile(myUserId, localName(myUserId), null))
+    override val profile: StateFlow<MyProfile> = _profile
+
+    private var syncService: SyncService? = null
+    private var roomList: RoomListEntriesWithDynamicAdaptersResult? = null
+    private var roomListHandle: TaskHandle? = null
+    private val rooms = mutableListOf<Room>()
+    private val refresh = Channel<Unit>(Channel.CONFLATED)
+    private var refreshJob: Job? = null
+
+    private fun http() = MatrixHttp(client.homeserver(), client.session().accessToken)
+
+    // ---- Sync --------------------------------------------------------------------------------------------------
+
+    override suspend fun start() {
+        if (syncService != null) return
+        scope.launch { loadProfile() }
+        refreshJob = scope.launch {
+            for (u in refresh) {
+                rebuildChats()
+                delay(150) // collapse bursts of room updates into one rebuild
+            }
+        }
+        val service = client.syncService().finish()
+        syncService = service
+        val listener = object : RoomListEntriesListener {
+            override fun onUpdate(roomEntriesUpdate: List<RoomListEntriesUpdate>) {
+                synchronized(rooms) { roomEntriesUpdate.forEach { apply(it) } }
+                refresh.trySend(Unit)
+            }
+        }
+        val result = service.roomListService().allRooms().entriesWithDynamicAdapters(500u, listener)
+        roomList = result
+        roomListHandle = result.entriesStream()
+        result.controller().setFilter(
+            RoomListEntriesDynamicFilterKind.All(listOf(RoomListEntriesDynamicFilterKind.NonSpace, RoomListEntriesDynamicFilterKind.NonLeft))
+        )
+        service.start()
+    }
+
+    override suspend fun stop() {
+        syncService?.stop()
+    }
+
+    private fun apply(u: RoomListEntriesUpdate) {
+        when (u) {
+            is RoomListEntriesUpdate.Append -> rooms.addAll(u.values)
+            is RoomListEntriesUpdate.Clear -> rooms.clear()
+            is RoomListEntriesUpdate.PushFront -> rooms.add(0, u.value)
+            is RoomListEntriesUpdate.PushBack -> rooms.add(u.value)
+            is RoomListEntriesUpdate.PopFront -> if (rooms.isNotEmpty()) rooms.removeAt(0)
+            is RoomListEntriesUpdate.PopBack -> if (rooms.isNotEmpty()) rooms.removeAt(rooms.lastIndex)
+            is RoomListEntriesUpdate.Insert -> rooms.add(u.index.toInt().coerceAtMost(rooms.size), u.value)
+            is RoomListEntriesUpdate.Set -> if (u.index.toInt() in rooms.indices) rooms[u.index.toInt()] = u.value
+            is RoomListEntriesUpdate.Remove -> if (u.index.toInt() in rooms.indices) rooms.removeAt(u.index.toInt())
+            is RoomListEntriesUpdate.Truncate -> while (rooms.size > u.length.toInt()) rooms.removeAt(rooms.lastIndex)
+            is RoomListEntriesUpdate.Reset -> { rooms.clear(); rooms.addAll(u.values) }
+        }
+    }
+
+    private suspend fun rebuildChats() {
+        val snapshot = synchronized(rooms) { rooms.toList() }
+        val summaries = snapshot.mapNotNull { room -> runCatching { summary(room) }.getOrNull() }
+        // Invites first, then the SDK's own order (most recent activity first). The Everyone room isn't a chat.
+        _chats.value = summaries.filterNot { it.name == EVERYONE_NAME && !it.isDirect && !it.isInvite }
+            .sortedWith(compareByDescending<ChatSummary> { it.isInvite })
+    }
+
+    private suspend fun summary(room: Room): ChatSummary {
+        val info = room.roomInfo()
+        val (preview, ts) = when (val latest = room.latestEvent()) {
+            is LatestEventValue.Remote -> {
+                val text = Mapping.previewOf(latest.content)
+                val who = if (info.isDirect || latest.isOwn) (if (latest.isOwn) "You: " else "") else Mapping.name(latest.profile, latest.sender) + ": "
+                (text?.let { who + it }) to latest.timestamp.toLong()
+            }
+            is LatestEventValue.Local -> Mapping.previewOf(latest.content)?.let { "You: $it" } to latest.timestamp.toLong()
+            is LatestEventValue.RemoteInvite -> "Wants to chat with you" to null
+            else -> null to null
+        }
+        val isInvite = info.membership == Membership.INVITED
+        val hero = info.heroes.firstOrNull()
+        return ChatSummary(
+            roomId = info.id,
+            name = info.displayName ?: room.displayName() ?: "Chat",
+            avatarUrl = info.avatarUrl ?: if (info.isDirect) hero?.avatarUrl else null,
+            lastMessage = preview,
+            timestamp = ts,
+            unread = info.notificationCount.toInt(),
+            isDirect = info.isDirect,
+            isInvite = isInvite,
+            inviterName = info.inviter?.let { it.displayName ?: localName(it.userId) },
+            memberCount = info.joinedMembersCount.toInt(),
+        )
+    }
+
+    // ---- Profile -----------------------------------------------------------------------------------------------
+
+    private suspend fun loadProfile() {
+        runCatching {
+            _profile.value = MyProfile(myUserId, client.displayName().ifBlank { localName(myUserId) }, client.avatarUrl())
+        }
+    }
+
+    override suspend fun setDisplayName(name: String) {
+        client.setDisplayName(name.trim())
+        loadProfile()
+    }
+
+    override suspend fun setAvatar(jpeg: ByteArray) {
+        client.uploadAvatar("image/jpeg", jpeg)
+        loadProfile()
+    }
+
+    // ---- People ------------------------------------------------------------------------------------------------
+
+    override suspend fun everyone(): List<Person> {
+        val alias = "#everyone:$serverName"
+        val roomId = runCatching { client.resolveRoomAlias(alias)?.roomId }.getOrNull()
+        var room = roomId?.let { client.getRoom(it) }
+        if (roomId != null && (room == null || room.membership() != Membership.JOINED)) {
+            room = runCatching { client.joinRoomByIdOrAlias(alias, emptyList()) }.getOrNull()
+        }
+        if (room == null) return peopleFromChats()
+        val members = room.members()
+        val people = mutableListOf<Person>()
+        while (true) {
+            val chunk = members.nextChunk(500u) ?: break
+            chunk.filter { it.membership is MembershipState.Join }
+                .filter { it.userId != myUserId }
+                .mapTo(people) { Person(it.userId, it.displayName?.takeIf { n -> n.isNotBlank() } ?: localName(it.userId), it.avatarUrl) }
+        }
+        return people.distinctBy { it.userId }.sortedBy { it.name.lowercase() }
+    }
+
+    /** Fallback when the server has no Everyone room: the people you already chat with. */
+    private suspend fun peopleFromChats(): List<Person> =
+        synchronized(rooms) { rooms.toList() }.mapNotNull { room ->
+            runCatching {
+                val info = room.roomInfo()
+                if (!info.isDirect) null else info.heroes.firstOrNull()?.let { Person(it.userId, it.displayName ?: localName(it.userId), it.avatarUrl) }
+            }.getOrNull()
+        }.distinctBy { it.userId }.sortedBy { it.name.lowercase() }
+
+    override suspend fun searchPeople(term: String): List<Person> {
+        if (term.trim().length < 2) return emptyList()
+        return client.searchUsers(term.trim(), 30u).results
+            .filter { it.userId != myUserId }
+            .map { Person(it.userId, it.displayName?.takeIf { n -> n.isNotBlank() } ?: localName(it.userId), it.avatarUrl) }
+    }
+
+    override suspend fun person(userId: String): Person {
+        val p = runCatching { client.getProfile(userId) }.getOrNull()
+        return Person(userId, p?.displayName?.takeIf { it.isNotBlank() } ?: localName(userId), p?.avatarUrl)
+    }
+
+    // ---- Chats -------------------------------------------------------------------------------------------------
+
+    override suspend fun openDirectChat(userId: String): String {
+        client.getDmRoom(userId)?.let { return it.id() }
+        return client.createRoom(
+            CreateRoomParameters(
+                name = null,
+                isEncrypted = true,
+                isDirect = true,
+                visibility = RoomVisibility.Private,
+                preset = RoomPreset.PRIVATE_CHAT,
+                invite = listOf(userId),
+            )
+        )
+    }
+
+    override suspend fun createGroup(name: String, members: List<String>): String =
+        client.createRoom(
+            CreateRoomParameters(
+                name = name.trim(),
+                isEncrypted = true,
+                isDirect = false,
+                visibility = RoomVisibility.Private,
+                preset = RoomPreset.PRIVATE_CHAT,
+                invite = members,
+            )
+        )
+
+    override suspend fun acceptInvite(roomId: String) {
+        client.getRoom(roomId)?.join()
+    }
+
+    override suspend fun declineInvite(roomId: String, block: Boolean) {
+        val room = client.getRoom(roomId) ?: return
+        if (block) runCatching { room.inviter()?.userId }.getOrNull()?.let { client.ignoreUser(it) }
+        room.leave()
+    }
+
+    override suspend fun leaveChat(roomId: String) {
+        client.getRoom(roomId)?.leave()
+    }
+
+    override fun openTimeline(roomId: String): ChatTimeline {
+        val room = client.getRoom(roomId) ?: error("Chat not found")
+        return RustChatTimeline(room, myUserId)
+    }
+
+    // ---- Blocking ----------------------------------------------------------------------------------------------
+
+    override suspend fun block(userId: String) = client.ignoreUser(userId)
+
+    override suspend fun unblock(userId: String) = client.unignoreUser(userId)
+
+    override suspend fun blocked(): List<Person> = client.ignoredUsers().map { person(it) }
+
+    // ---- Media -------------------------------------------------------------------------------------------------
+
+    override suspend fun thumbnail(mxcUrl: String, sizePx: Int): ByteArray? = runCatching {
+        MediaSource.fromUrl(mxcUrl).use { client.getMediaThumbnail(it, sizePx.toULong(), sizePx.toULong(), false) }
+    }.getOrNull()
+
+    override suspend fun mediaThumbnail(mediaJson: String, sizePx: Int): ByteArray? = runCatching {
+        MediaSource.fromJson(mediaJson).use { client.getMediaThumbnail(it, sizePx.toULong(), sizePx.toULong(), false) }
+    }.getOrNull()
+
+    // ---- Admin -------------------------------------------------------------------------------------------------
+
+    override suspend fun isAdmin(): Boolean = runCatching {
+        http().get("/_synapse/admin/v1/users/${enc(myUserId)}/admin")["admin"].str() == "true"
+    }.getOrDefault(false)
+
+    override suspend fun createInvite(days: Int): String {
+        val reply = http().post(
+            "/_synapse/admin/v1/registration_tokens/new",
+            buildJsonObject {
+                put("uses_allowed", 1)
+                put("expiry_time", System.currentTimeMillis() + days * 24L * 3600 * 1000)
+            },
+        )
+        val token = reply["token"].str() ?: error("The server didn't return an invite code")
+        return PeerChatLink.join(serverName, token)
+    }
+
+    // ---- Privacy & security ------------------------------------------------------------------------------------
+
+    override suspend fun devices(): List<Device> {
+        val thisDevice = client.deviceId()
+        val list = http().get("/_matrix/client/v3/devices")["devices"] as? JsonArray ?: return emptyList()
+        return list.map { it.jsonObject }.map {
+            val id = it["device_id"].str().orEmpty()
+            Device(
+                id = id,
+                name = it["display_name"].str()?.takeIf { n -> n.isNotBlank() } ?: "Unnamed device",
+                lastSeen = it["last_seen_ts"]?.jsonPrimitive?.longOrNull,
+                isThisDevice = id == thisDevice,
+            )
+        }.sortedByDescending { it.isThisDevice }
+    }
+
+    override suspend fun removeDevice(deviceId: String) {
+        InteractiveAuth(http(), userId = myUserId, password = callbacks.currentPassword())
+            .post("/_matrix/client/v3/delete_devices", buildJsonObject { put("devices", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(deviceId)) }) })
+    }
+
+    override suspend fun safetyPhraseIsSet(): Boolean = client.encryption().recoveryState() == RecoveryState.ENABLED
+
+    override suspend fun setSafetyPhrase(phrase: String) {
+        val normalized = SafetyPhrase.normalize(phrase)
+        val encryption = client.encryption()
+        // A new phrase replaces the old one: this phone has the keys, so they're uploaded again under the new phrase.
+        if (encryption.recoveryState() == RecoveryState.ENABLED) encryption.disableRecovery()
+        // 1. Protect the encrypted-message keys with the phrase (Matrix secret storage + key backup).
+        SecretStorageKey.newFromPassphrase(normalized).use { key ->
+            encryption.enableRecovery(
+                waitForBackupsToUpload = false,
+                key = key,
+                progressListener = object : EnableRecoveryProgressListener {
+                    override fun onUpdate(status: EnableRecoveryProgress) = Unit
+                },
+            )
+        }
+        // 2. Make the account password the one derived from the phrase, so the phrase + safety card signs in.
+        val newPassword = SafetyPhrase.loginPassword(normalized, myUserId)
+        InteractiveAuth(http(), userId = myUserId, password = callbacks.currentPassword()).post(
+            "/_matrix/client/v3/account/password",
+            buildJsonObject { put("new_password", newPassword); put("logout_devices", false) },
+        )
+        callbacks.passwordChanged(newPassword)
+    }
+
+    override fun safetyCardLink(): String = PeerChatLink.card(serverName, myUserId)
+
+    override suspend fun signOut() {
+        runCatching { syncService?.stop() }
+        runCatching { client.logout() }
+        end()
+    }
+
+    override suspend fun deleteAccount() {
+        runCatching { syncService?.stop() }
+        client.deactivateAccount(callbacks.currentPassword(), true)
+        end()
+    }
+
+    private fun end() {
+        roomListHandle?.cancel()
+        refreshJob?.cancel()
+        scope.cancel()
+        callbacks.ended()
+    }
+
+    companion object {
+        const val EVERYONE_NAME = "Everyone"
+
+        /** "@mary-smith-k3f9:server" -> "Mary Smith", used only when a person has no display name yet. */
+        fun localName(userId: String): String =
+            userId.removePrefix("@").substringBefore(':').substringBeforeLast('-')
+                .split('-', '.', '_').filter { it.isNotBlank() }
+                .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+                .ifBlank { "Member" }
+
+        private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+    }
+}

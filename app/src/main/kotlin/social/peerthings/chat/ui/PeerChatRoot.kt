@@ -1,0 +1,248 @@
+package social.peerthings.chat.ui
+
+import android.Manifest
+import android.net.Uri
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import social.peerthings.chat.PeerChatApp
+import social.peerthings.chat.core.links.PeerChatLink
+import social.peerthings.chat.core.media.Jpeg
+import social.peerthings.chat.core.media.Photos
+import social.peerthings.chat.feature.onboarding.JoinScreen
+import social.peerthings.chat.feature.onboarding.JoinState
+import social.peerthings.chat.feature.onboarding.NotificationsScreen
+import social.peerthings.chat.feature.onboarding.RestoreScreen
+import social.peerthings.chat.feature.onboarding.RestoreState
+import social.peerthings.chat.feature.onboarding.ScanScreen
+import social.peerthings.chat.feature.onboarding.WelcomeScreen
+import social.peerthings.chat.ui.components.Images
+import social.peerthings.chat.ui.components.LocalImages
+
+/** Opens the system photo picker; the picked photo comes back already shrunk to JPEG. */
+fun interface PhotoPicker {
+    fun pick(maxSide: Int, onPicked: (Jpeg) -> Unit)
+}
+
+val LocalPhotoPicker = staticCompositionLocalOf<PhotoPicker> { PhotoPicker { _, _ -> } }
+
+/** Turns an error into a sentence for the screen. */
+fun friendly(e: Throwable): String {
+    val m = e.message.orEmpty()
+    return when {
+        "M_FORBIDDEN" in m || "Invalid username or password" in m -> "That didn't work. Check the words and try again."
+        "UnknownHost" in m || "Unable to resolve" in m || "timeout" in m.lowercase() || "connect" in m.lowercase() -> "Can't reach the server. Check your internet connection."
+        m.isNotBlank() && m.length < 160 -> m
+        else -> "Something went wrong. Please try again."
+    }
+}
+
+@Composable
+fun PeerChatRoot(app: PeerChatApp) {
+    val nav = app.nav
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val session by app.accounts.session.collectAsStateWithLifecycle()
+    var ready by remember { mutableStateOf(nav.stack.isNotEmpty()) }
+
+    // Photo picker shared by every screen.
+    var pending by remember { mutableStateOf<Pair<Int, (Jpeg) -> Unit>?>(null) }
+    val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        val p = pending; pending = null
+        if (uri != null && p != null) scope.launch {
+            Photos.load(context, uri, p.first)?.let(p.second) ?: Toast.makeText(context, "Couldn't open that photo.", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val picker = remember {
+        PhotoPicker { maxSide, onPicked ->
+            pending = maxSide to onPicked
+            pickLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (nav.stack.isEmpty()) {
+            val s = app.accounts.restore()
+            nav.reset(if (s != null) Screen.Home else Screen.Welcome)
+        }
+        ready = true
+    }
+
+    // Signed out (or account deleted): back to the start.
+    LaunchedEffect(session, ready) {
+        if (ready && session == null && nav.top?.let { isSignedInScreen(it) } == true) nav.reset(Screen.Welcome)
+    }
+
+    // Links from outside the app: invites, people's codes and safety cards.
+    LaunchedEffect(ready) {
+        if (!ready) return@LaunchedEffect
+        nav.incoming.collect { link ->
+            link ?: return@collect
+            nav.incoming.value = null
+            val signedIn = app.accounts.session.value != null
+            when (link) {
+                is PeerChatLink.Join ->
+                    if (signedIn) Toast.makeText(context, "You're already signed in. Invites are for new people.", Toast.LENGTH_LONG).show()
+                    else { nav.reset(Screen.Welcome); nav.push(Screen.Join(link)) }
+                is PeerChatLink.User -> if (signedIn) nav.push(Screen.Person(link.userId))
+                is PeerChatLink.Card -> if (!signedIn) { nav.reset(Screen.Welcome); nav.push(Screen.Restore(link)) }
+            }
+        }
+    }
+    LaunchedEffect(ready) {
+        if (!ready) return@LaunchedEffect
+        nav.openRoom.collect { room ->
+            room ?: return@collect
+            nav.openRoom.value = null
+            if (app.accounts.session.value != null) { nav.reset(Screen.Home); nav.push(Screen.Chat(room)) }
+        }
+    }
+
+    BackHandler(enabled = nav.stack.size > 1 || (nav.top == Screen.Home && nav.tab != Tab.Chats)) {
+        if (nav.stack.size > 1) nav.pop() else nav.tab = Tab.Chats
+    }
+
+    val images = remember(session) { Images(session) }
+    CompositionLocalProvider(LocalImages provides images, LocalPhotoPicker provides picker) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            val top = nav.top
+            val s = session
+            when {
+                !ready || top == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                isSignedInScreen(top) && s != null -> SignedIn(app, s, top)
+                isSignedInScreen(top) -> Box(Modifier.fillMaxSize())
+                else -> SignedOut(app, top)
+            }
+        }
+    }
+}
+
+private fun isSignedInScreen(s: Screen) = when (s) {
+    Screen.Welcome, Screen.ScanInvite, Screen.ScanCard, is Screen.Join, is Screen.Restore -> false
+    else -> true
+}
+
+@Composable
+private fun SignedOut(app: PeerChatApp, screen: Screen) {
+    val nav = app.nav
+    val scope = rememberCoroutineScope()
+    val picker = LocalPhotoPicker.current
+    when (screen) {
+        Screen.Welcome -> WelcomeScreen(onHaveInvite = { nav.push(Screen.ScanInvite) }, onHaveCard = { nav.push(Screen.Restore(null)) })
+
+        Screen.ScanInvite -> {
+            var error by remember { mutableStateOf<String?>(null) }
+            ScanScreen("Scan your invite", "Point the camera at the invite QR code you were sent.", error, onResult = { text ->
+                when (val link = PeerChatLink.parse(text)) {
+                    is PeerChatLink.Join -> nav.replace(Screen.Join(link))
+                    else -> error = "That isn't a PeerChat invite."
+                }
+            }, onBack = { nav.pop() })
+        }
+
+        is Screen.Join -> {
+            var state by remember(screen) { mutableStateOf(JoinState()) }
+            var photo by remember(screen) { mutableStateOf<Jpeg?>(null) }
+            LaunchedEffect(screen) {
+                state = runCatching { app.accounts.checkInvite(screen.invite) }.fold(
+                    { ok -> state.copy(checking = false, inviteOk = ok, error = if (ok) null else "This invite has been used or has expired. Ask for a new one.") },
+                    { e -> state.copy(checking = false, inviteOk = false, error = friendly(e)) },
+                )
+            }
+            JoinScreen(
+                state,
+                onName = { state = state.copy(name = it.take(60)) },
+                onPickPhoto = {
+                    picker.pick(512) { jpeg ->
+                        photo = jpeg
+                        state = state.copy(photo = android.graphics.BitmapFactory.decodeByteArray(jpeg.bytes, 0, jpeg.bytes.size)?.asImageBitmap())
+                    }
+                },
+                onJoin = {
+                    state = state.copy(busy = true, error = null)
+                    scope.launch {
+                        runCatching { app.accounts.signUp(screen.invite, state.name, photo?.bytes) }
+                            .onSuccess {
+                                nav.reset(Screen.Home)
+                                if (!app.prefs.askedNotifications && Build.VERSION.SDK_INT >= 33) nav.push(Screen.NotificationsOptIn)
+                            }
+                            .onFailure { e -> state = state.copy(busy = false, error = friendly(e)) }
+                    }
+                },
+                onBack = { nav.pop() },
+            )
+        }
+
+        is Screen.Restore -> {
+            var state by remember(screen) { mutableStateOf(RestoreState()) }
+            RestoreScreen(
+                hasCard = screen.card != null, state = state,
+                onScanCard = { nav.push(Screen.ScanCard) },
+                onPhrase = { state = state.copy(phrase = it, error = null) },
+                onSignIn = {
+                    val card = screen.card ?: return@RestoreScreen
+                    state = state.copy(busy = true, error = null)
+                    scope.launch {
+                        runCatching { app.accounts.signInWithCard(card, state.phrase) }
+                            .onSuccess {
+                                nav.reset(Screen.Home)
+                                if (!app.prefs.askedNotifications && Build.VERSION.SDK_INT >= 33) nav.push(Screen.NotificationsOptIn)
+                            }
+                            .onFailure { e -> state = state.copy(busy = false, error = friendly(e)) }
+                    }
+                },
+                onBack = { nav.pop() },
+            )
+        }
+
+        Screen.ScanCard -> {
+            var error by remember { mutableStateOf<String?>(null) }
+            ScanScreen("Scan your safety card", "Point the camera at the QR code on your safety card.", error, onResult = { text ->
+                when (val link = PeerChatLink.parse(text)) {
+                    is PeerChatLink.Card -> { nav.pop(); nav.replace(Screen.Restore(link)) }
+                    else -> error = "That isn't a PeerChat safety card."
+                }
+            }, onBack = { nav.pop() })
+        }
+
+        else -> Unit
+    }
+}
+
+@Composable
+fun NotificationsOptInRoute(app: PeerChatApp) {
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        app.prefs.notifications = granted
+        app.nav.pop()
+    }
+    NotificationsScreen(
+        onAllow = {
+            app.prefs.askedNotifications = true
+            if (Build.VERSION.SDK_INT >= 33) launcher.launch(Manifest.permission.POST_NOTIFICATIONS) else app.nav.pop()
+        },
+        onSkip = { app.prefs.askedNotifications = true; app.prefs.notifications = false; app.nav.pop() },
+    )
+}
