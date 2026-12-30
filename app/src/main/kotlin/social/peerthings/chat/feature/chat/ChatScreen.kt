@@ -29,14 +29,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,6 +71,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import social.peerthings.chat.core.model.ChatItem
+import social.peerthings.chat.core.model.Encryption
 import social.peerthings.chat.core.model.MessageBody
 import social.peerthings.chat.core.model.SendStatus
 import social.peerthings.chat.core.model.preview
@@ -81,6 +90,13 @@ data class ChatScreenState(
     val items: List<ChatItem>,
     val draft: String = "",
     val replyTo: ChatItem.Message? = null,
+    val encryption: Encryption = Encryption.On,
+    /** A call is going on in this chat. */
+    val callActive: Boolean = false,
+    /** ...and this account is already in it (perhaps on another phone). */
+    val inCall: Boolean = false,
+    /** People in this chat whose security key changed. */
+    val identityWarnings: List<social.peerthings.chat.core.model.IdentityWarning> = emptyList(),
 )
 
 interface ChatActions {
@@ -88,6 +104,13 @@ interface ChatActions {
     fun draft(text: String)
     fun send()
     fun pickPhoto()
+    fun pickFile()
+    fun openFile(message: ChatItem.Message)
+    fun turnOnEncryption()
+    fun call(video: Boolean)
+    fun joinCall()
+    fun acceptIdentity(userId: String)
+    fun verifyPerson(userId: String)
     fun reply(message: ChatItem.Message?)
     fun react(message: ChatItem.Message, key: String)
     fun copy(message: ChatItem.Message)
@@ -100,6 +123,9 @@ interface ChatActions {
 @Composable
 fun ChatScreen(state: ChatScreenState, actions: ChatActions, now: Long = System.currentTimeMillis()) {
     var menuFor by remember { mutableStateOf<ChatItem.Message?>(null) }
+    var attachOpen by remember { mutableStateOf(false) }
+    var askEncrypt by remember { mutableStateOf(false) }
+    val encrypted = state.encryption == Encryption.On
     val list = rememberLazyListState()
     // Newest message at the bottom: the list is reversed.
     val reversed = remember(state.items) { state.items.asReversed() }
@@ -112,11 +138,18 @@ fun ChatScreen(state: ChatScreenState, actions: ChatActions, now: Long = System.
 
     Scaffold(
         topBar = {
-            PeerTopBar(state.name, onBack = actions::back, actions = {
-                IconButton(actions::openInfo) { Avatar(state.name, state.avatarUrl, size = 38.dp) }
-            })
+            Column {
+                PeerTopBar(state.name, onBack = actions::back, actions = {
+                    // Calls, like photos and files, only happen in encrypted chats.
+                    IconButton({ if (encrypted) actions.call(false) else askEncrypt = true }) { Icon(Icons.Filled.Call, contentDescription = "Voice call", modifier = Modifier.size(26.dp)) }
+                    IconButton({ if (encrypted) actions.call(true) else askEncrypt = true }) { Icon(Icons.Filled.Videocam, contentDescription = "Video call", modifier = Modifier.size(28.dp)) }
+                    IconButton(actions::openInfo) { Avatar(state.name, state.avatarUrl, size = 38.dp) }
+                })
+                if (state.callActive && !state.inCall) CallBanner(state.isGroup, onJoin = actions::joinCall)
+                state.identityWarnings.forEach { w -> IdentityBanner(w, onAccept = { actions.acceptIdentity(w.userId) }, onVerify = { actions.verifyPerson(w.userId) }) }
+            }
         },
-        bottomBar = { Composer(state, actions) },
+        bottomBar = { Composer(state, actions, onAttach = { if (encrypted) attachOpen = true else askEncrypt = true }) },
     ) { pad ->
         LazyColumn(
             Modifier.fillMaxSize().padding(pad),
@@ -125,15 +158,42 @@ fun ChatScreen(state: ChatScreenState, actions: ChatActions, now: Long = System.
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            // Shown just above the composer (the list is reversed), so it's always in view.
+            if (state.encryption == Encryption.Off) item(key = "not-encrypted") { NotEncryptedBanner(onTurnOn = { askEncrypt = true }) }
             items(reversed, key = { it.key }) { item ->
                 when (item) {
                     is ChatItem.Day -> DayChip(dayLabel(item.timestamp, now))
                     is ChatItem.System -> SystemLine(item.text)
-                    is ChatItem.Message -> Bubble(item, state.isGroup, onLongPress = { menuFor = item }, onReact = { k -> actions.react(item, k) })
+                    is ChatItem.Message -> Bubble(item, state.isGroup, onLongPress = { menuFor = item }, onReact = { k -> actions.react(item, k) }, onOpen = { actions.openFile(item) })
                 }
             }
-            item(key = "encrypted-note") { EncryptedNote() }
+            // Only claim encryption when the room really is encrypted.
+            if (encrypted) item(key = "encrypted-note") { EncryptedNote() }
         }
+    }
+
+    if (attachOpen) {
+        ModalBottomSheet(onDismissRequest = { attachOpen = false }) {
+            SheetRow("Photo", Icons.Filled.Photo) { attachOpen = false; actions.pickPhoto() }
+            SheetRow("File", Icons.Filled.Description) { attachOpen = false; actions.pickFile() }
+            Text(
+                "Photos and files are encrypted on your phone before they're sent.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+            )
+            Spacer(Modifier.navigationBarsPadding().heightIn(min = 12.dp))
+        }
+    }
+
+    if (askEncrypt) {
+        AlertDialog(
+            onDismissRequest = { askEncrypt = false },
+            icon = { Icon(Icons.Filled.Lock, contentDescription = null) },
+            title = { Text("Turn on encryption?") },
+            text = { Text("This chat isn't end-to-end encrypted. Turn it on so only the people in this chat can read messages, see photos and files, and join calls. Once it's on, it can't be turned off.") },
+            confirmButton = { Button({ askEncrypt = false; actions.turnOnEncryption() }) { Text("Turn on") } },
+            dismissButton = { TextButton({ askEncrypt = false }) { Text("Not now") } },
+        )
     }
 
     menuFor?.let { m ->
@@ -189,9 +249,52 @@ private fun EncryptedNote() {
     }
 }
 
+@Composable
+private fun IdentityBanner(w: social.peerthings.chat.core.model.IdentityWarning, onAccept: () -> Unit, onVerify: () -> Unit) {
+    val first = w.name.substringBefore(' ')
+    Surface(color = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 4.dp)) {
+            Text(
+                if (w.wasVerified) "$first was verified, but their security key has changed. New messages won't be shared with them until you check."
+                else "$first's security key changed. That happens when someone resets their account, or if someone is trying to listen in.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Row(Modifier.align(Alignment.End)) {
+                TextButton(onAccept) { Text(if (w.wasVerified) "Stop trusting the old key" else "OK") }
+                TextButton(onVerify) { Text("Verify $first") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallBanner(isGroup: Boolean, onJoin: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.Call, contentDescription = null)
+            Spacer(Modifier.width(10.dp))
+            Text(if (isGroup) "A call is going on" else "Call in progress", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            Button(onJoin) { Text("Join") }
+        }
+    }
+}
+
+@Composable
+private fun NotEncryptedBanner(onTurnOn: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer, shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+        Row(Modifier.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.LockOpen, contentDescription = null)
+            Spacer(Modifier.width(10.dp))
+            Text("This chat is not encrypted", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            TextButton(onTurnOn) { Text("Turn on") }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Bubble(m: ChatItem.Message, isGroup: Boolean, onLongPress: () -> Unit, onReact: (String) -> Unit) {
+private fun Bubble(m: ChatItem.Message, isGroup: Boolean, onLongPress: () -> Unit, onReact: (String) -> Unit, onOpen: () -> Unit = {}) {
     val mine = m.isMine
     val bg = if (mine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh
     val fg = if (mine) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
@@ -201,7 +304,7 @@ private fun Bubble(m: ChatItem.Message, isGroup: Boolean, onLongPress: () -> Uni
             Surface(
                 color = bg, contentColor = fg,
                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = if (mine) 20.dp else 6.dp, bottomEnd = if (mine) 6.dp else 20.dp),
-                modifier = Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress),
+                modifier = Modifier.combinedClickable(onClick = { if (m.body is MessageBody.File) onOpen() }, onLongClick = onLongPress),
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
                     if (!mine && isGroup) Text(m.senderName, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
@@ -250,13 +353,46 @@ private fun MessageContent(body: MessageBody) {
             PhotoThumb(body)
             body.caption?.takeIf { it.isNotBlank() && !it.endsWith(".jpg") }?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
         }
+        is MessageBody.File -> FileChip(body)
         MessageBody.Waiting -> Text(
             "Waiting for this message. It will appear when the sender's phone is online.",
+            style = MaterialTheme.typography.bodyMedium, fontStyle = FontStyle.Italic,
+        )
+        MessageBody.Untrusted -> Text(
+            "Hidden: sent from a device its owner hasn't confirmed. It could be someone else using their account.",
             style = MaterialTheme.typography.bodyMedium, fontStyle = FontStyle.Italic,
         )
         MessageBody.Deleted -> Text("Message deleted", style = MaterialTheme.typography.bodyMedium, fontStyle = FontStyle.Italic)
         else -> Text(body.preview(), style = MaterialTheme.typography.bodyLarge)
     }
+}
+
+@Composable
+private fun FileChip(body: MessageBody.File) {
+    Row(Modifier.padding(vertical = 4.dp).widthIn(min = 180.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(LocalContentColorSafe().copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(26.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text(body.name, style = MaterialTheme.typography.bodyLarge, maxLines = 2)
+            Text(listOfNotNull(fileKind(body), body.size?.let(::fileSize), "tap to open").joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall, color = LocalContentColorSafe().copy(alpha = 0.75f))
+        }
+    }
+}
+
+@Composable
+private fun LocalContentColorSafe() = androidx.compose.material3.LocalContentColor.current
+
+private fun fileKind(body: MessageBody.File): String? =
+    body.name.substringAfterLast('.', "").takeIf { it.isNotEmpty() && it.length <= 5 }?.uppercase()
+
+/** "820 KB", "3.4 MB". */
+fun fileSize(bytes: Long): String = when {
+    bytes < 1_000 -> "$bytes bytes"
+    bytes < 1_000_000 -> "${bytes / 1_000} KB"
+    else -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1_000_000.0)
 }
 
 @Composable
@@ -277,7 +413,7 @@ private fun PhotoThumb(body: MessageBody.Image) {
 }
 
 @Composable
-private fun Composer(state: ChatScreenState, actions: ChatActions) {
+private fun Composer(state: ChatScreenState, actions: ChatActions, onAttach: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.background, tonalElevation = 2.dp) {
         Column(Modifier.navigationBarsPadding().imePadding()) {
             state.replyTo?.let { r ->
@@ -292,7 +428,7 @@ private fun Composer(state: ChatScreenState, actions: ChatActions) {
                 }
             }
             Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                IconButton(actions::pickPhoto, Modifier.size(56.dp)) { Icon(Icons.Filled.Photo, contentDescription = "Send a photo", modifier = Modifier.size(28.dp)) }
+                IconButton(onAttach, Modifier.size(56.dp)) { Icon(Icons.Filled.AttachFile, contentDescription = "Send a photo or file", modifier = Modifier.size(28.dp)) }
                 OutlinedTextField(
                     value = state.draft,
                     onValueChange = actions::draft,

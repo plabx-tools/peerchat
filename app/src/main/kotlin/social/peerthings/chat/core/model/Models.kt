@@ -12,6 +12,10 @@ data class ChatSummary(
     val isInvite: Boolean,
     val inviterName: String? = null,
     val memberCount: Int = 0,
+    /** Someone is in a call in this chat right now. */
+    val callActive: Boolean = false,
+    /** This phone's account is one of the people in that call. */
+    val inCall: Boolean = false,
 )
 
 /** A person on the server. The Matrix ID is kept for the app's use and never shown. */
@@ -64,12 +68,33 @@ sealed interface ChatItem {
 sealed interface MessageBody {
     data class Text(val text: String) : MessageBody
     data class Image(val caption: String?, val mediaJson: String?, val width: Int?, val height: Int?) : MessageBody
-    data class File(val name: String) : MessageBody
+    /** A document or other file. [mediaJson] is the SDK's media source (encrypted in encrypted chats). */
+    data class File(val name: String, val mediaJson: String? = null, val mimetype: String? = null, val size: Long? = null) : MessageBody
     data class Voice(val seconds: Int?) : MessageBody
     /** An encrypted message whose key hasn't arrived yet. */
     data object Waiting : MessageBody
+    /** Sent from a device its owner hasn't signed, so it isn't shown. */
+    data object Untrusted : MessageBody
     data object Deleted : MessageBody
     data object Unsupported : MessageBody
+}
+
+/** Whether a chat is end-to-end encrypted. Unknown until the app has checked the room's state. */
+enum class Encryption { On, Off, Unknown }
+
+/** Someone in a chat whose security key changed since this phone first saw it. */
+data class IdentityWarning(val userId: String, val name: String, val wasVerified: Boolean)
+
+/** Where an emoji verification is up to. */
+sealed interface VerifyStep {
+    data object Idle : VerifyStep
+    /** Someone asked to verify with you. */
+    data class Incoming(val userId: String, val name: String) : VerifyStep
+    data class Waiting(val name: String) : VerifyStep
+    data class Emojis(val name: String, val emojis: List<Pair<String, String>>) : VerifyStep
+    data class Confirmed(val name: String) : VerifyStep
+    data class Done(val name: String) : VerifyStep
+    data class Stopped(val message: String) : VerifyStep
 }
 
 data class Reaction(val key: String, val count: Int, val mine: Boolean)
@@ -85,6 +110,7 @@ fun MessageBody.preview(): String = when (this) {
     is MessageBody.File -> "File: $name"
     is MessageBody.Voice -> "Voice message"
     MessageBody.Waiting -> "Waiting for this message"
+    MessageBody.Untrusted -> "Hidden: sent from an unconfirmed device"
     MessageBody.Deleted -> "Message deleted"
     MessageBody.Unsupported -> "Message"
 }

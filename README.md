@@ -7,19 +7,22 @@ Matrix server. It is **invite only**: nobody can sign up without an invite from 
 - **Sign up in under a minute.** Scan an invite, type your name, done. No email address, no phone number and no password to remember.
 - **Find people easily.** The People tab lists everyone on your server. Search by name or scan someone's code.
 - **Three tabs:** Chats, People, Settings. **Settings has three sections:** Profile, Notifications, Privacy & security.
-- **End-to-end encrypted** chats, photos, replies and reactions.
+- **End-to-end encrypted** chats, photos, files, replies and reactions. Photos and files are only sent in encrypted chats, and a chat that isn't encrypted shows a warning with a **Turn on** button.
+- **Voice and video calls**, end-to-end encrypted, in private chats and groups. A private-chat call rings the other phone; a group call shows a **Join** banner. Calls run on your own servers (see [Calls](#calls)).
 - **Safety phrase and safety card**: six words plus a QR card. Together they let you sign in on a new phone and keep your old messages.
 
 Screens (drawn from the real code with made-up people): see `app/src/test/snapshots/images/`.
 
 ## Status
 
-This is the first prototype (version 0.1.0). It builds and its tests pass, but **it hasn't been tried against a
-real Matrix server yet**. The build machine has no Android emulator, so the first real test is installing it on a phone.
+Version 1.0.0. It builds and its tests pass, but **it hasn't been tried against a real Matrix server yet**, and calls
+haven't been tried against a real LiveKit server. The build machine has no Android emulator, so the first real test is
+installing it on a phone.
 
 Not in this version:
-- Push notifications when the app is closed (UnifiedPush). Notifications only work while PeerChat runs in the background.
-- Voice messages, sending files other than photos, editing messages, and calls.
+- Push notifications when the app is closed (UnifiedPush). Notifications, including incoming calls, only work while
+  PeerChat runs in the background.
+- Voice messages and editing messages.
 - Chat details (group members, leaving a group from inside the chat).
 
 ## The server
@@ -29,9 +32,14 @@ PeerChat expects a private Synapse server that you run. Settings in `homeserver.
 ```yaml
 server_name: "chat.example.org"
 
-# Invite only: sign-up needs a single-use token, made by an admin.
+# Invite only: sign-up needs a token (an invite), made by an admin. With no invites, nobody can join,
+# so a new server starts closed. Never set enable_registration without registration_requires_token.
 enable_registration: true
 registration_requires_token: true
+
+# Lets the panel's "Mute" work (signed in and can read, can't post).
+experimental_features:
+  msc3823_account_suspension: true
 
 # Everyone joins one room, which feeds the People tab. PeerChat hides it from the chat list.
 auto_join_rooms:
@@ -46,7 +54,17 @@ user_directory:
 
 # A private server: no federation with other Matrix servers.
 federation_domain_whitelist: []
+
+# Every new room is end-to-end encrypted, whichever app creates it. PeerChat creates encrypted
+# rooms itself; this makes the server enforce the same default for other apps and auto-created rooms.
+encryption_enabled_by_default_for_room_type: all
+
+# Largest photo or file people can send (PeerChat refuses files over 100 MB).
+max_upload_size: 100M
 ```
+
+The encryption setting applies to rooms created after it's set; it doesn't change existing rooms. matrix-panel's
+Overview warns about any room that isn't encrypted.
 
 Synapse needs to be recent enough for **simplified sliding sync** (Synapse 1.114 or later). Serve
 `https://chat.example.org/.well-known/matrix/client` if Synapse runs on a different host name.
@@ -68,6 +86,76 @@ and shows it as a QR code, or shares it as a `peerchat://join?...` link.
 This uses Synapse's admin API (`/_synapse/admin/v1/registration_tokens/new`), so `/_synapse/admin/` must be reachable
 from the phone for that one button. If you keep the admin API private (recommended), make invites with
 `matrix-panel` instead. The QR code it shows works the same way.
+
+## Calls
+
+PeerChat calls use **MatrixRTC**, the current Matrix standard for calls (it also handles one-to-one calls).
+The call screen is [Element Call](https://github.com/element-hq/element-call), bundled inside the APK
+(`io.element.android:element-call-embedded`) and served to a WebView from the app's own files, so no outside call
+website is used. Analytics, crash reporting and optional downloads inside it are blocked. Calls are end-to-end
+encrypted with a key per person, shared only with the people in the call.
+
+Calls, like photos and files, only start in encrypted chats.
+
+### What the server needs
+
+Media goes through a **LiveKit** server (an SFU), not phone to phone, and an **authorization service** turns a
+Matrix sign-in into a LiveKit ticket. Nothing here is public: keep federation off and only your own server's users
+can start calls.
+
+1. **LiveKit server** ([livekit-server](https://github.com/livekit/livekit)), for example `livekit.example.org`.
+   Turn on its built-in TURN so calls work on strict mobile and office networks.
+   ```yaml
+   # livekit.yaml
+   port: 7880                    # HTTP/WebSocket, behind your TLS reverse proxy as wss://livekit.example.org
+   rtc:
+     tcp_port: 7881
+     port_range_start: 50100
+     port_range_end: 50200
+     use_external_ip: true
+   turn:
+     enabled: true
+     udp_port: 3478
+     tls_port: 5349
+     domain: livekit.example.org
+   keys:
+     peerchat: "<a long random secret>"   # keep this out of git
+   ```
+2. **MatrixRTC authorization service** ([lk-jwt-service](https://github.com/element-hq/lk-jwt-service)), for
+   example at `https://livekit.example.org/livekit/jwt`:
+   ```sh
+   LIVEKIT_URL=wss://livekit.example.org
+   LIVEKIT_KEY=peerchat
+   LIVEKIT_SECRET_FROM_FILE=/run/private/livekit_secret
+   LIVEKIT_FULL_ACCESS_HOMESERVERS=chat.example.org   # only your server's users can start calls
+   ```
+3. **Tell the app where calls go**: add `rtc_foci` to `https://chat.example.org/.well-known/matrix/client`:
+   ```json
+   {
+     "m.homeserver": { "base_url": "https://chat.example.org" },
+     "org.matrix.msc4143.rtc_foci": [
+       { "type": "livekit", "livekit_service_url": "https://livekit.example.org/livekit/jwt" }
+     ]
+   }
+   ```
+4. **Synapse** (`homeserver.yaml`):
+   ```yaml
+   experimental_features:
+     msc3266_enabled: true   # room summaries: see who's in a call before joining
+     msc4222_enabled: true   # reliable call membership in sync
+   # Delayed events (MSC4140): someone whose phone drops leaves the call cleanly.
+   max_event_delay_duration: 24h
+
+   # Calls send more events than chat; raise the limits so they aren't cut off.
+   rc_message:
+     per_second: 0.5
+     burst_count: 30
+   rc_delayed_event_mgmt:
+     per_second: 1
+     burst_count: 20
+   ```
+5. **Firewall**: open 443/tcp (reverse proxy), 7881/tcp, 50100–50200/udp, 3478/udp and 5349/tcp to the LiveKit server.
+6. **Check it** with matrix-panel's **Calls** page: it tests each of these pieces and shows calls in progress.
 
 ## Building
 
@@ -103,6 +191,24 @@ peerchat.keyPassword=...
 
 Then `./gradlew assembleRelease`.
 
+## Who can read what
+
+- **The server can't read** messages, photos, files or calls: they're end-to-end encrypted, and the keys stay on phones.
+  Key backup is encrypted with the safety phrase.
+- **The server can see** who is in which chat, when messages are sent, group names and photos, people's names and
+  profile pictures, read receipts and typing (Matrix doesn't encrypt these).
+- **Signed devices only.** Every account gets signing keys (cross-signing) at sign-up, and a new phone signs itself
+  when you sign in with your safety card and phrase. PeerChat only shares message keys with signed devices
+  (`CollectStrategy.IDENTITY_BASED_STRATEGY`) and hides messages from unsigned ones
+  (`TrustRequirement.CROSS_SIGNED_OR_LEGACY`). So a device that someone with server access adds to an account gets
+  nothing: they can't sign it without the owner's keys.
+- **Key changes are flagged.** Each phone remembers the first security key it sees for each person. If it changes, the
+  chat shows a warning until you accept it or verify again. If you had verified the person, new messages aren't shared
+  with them until you check.
+- **Verify** (on a person's profile): both phones show seven emoji; compare them on a call or in person. A match proves
+  nobody, including the server, is in the middle. Verified people get a badge, and a later key change is a serious
+  warning.
+
 ## How sign-in works
 
 - **Sign-up:** the invite's token goes to Synapse's token registration. The app picks a hidden username from your
@@ -131,6 +237,8 @@ them with made-up people.
 
 ## Credits
 
+- Calls: [Element Call](https://github.com/element-hq/element-call), embedded (AGPL-3.0). Its source is public at that
+  link; PeerChat doesn't change it.
 - Word list: [EFF short word list](https://www.eff.org/dice) (CC BY 3.0).
 - [matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) (Apache 2.0).
 - [Element X Android](https://github.com/element-hq/element-x-android) was read as a reference for using the SDK. No code was copied.

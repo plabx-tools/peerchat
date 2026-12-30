@@ -13,6 +13,8 @@ matrix_sdk = "2026.12.22"
 junit = "4.13.2"
 paparazzi = "2.0.0-alpha06"
 jna = "5.19.1"
+webkit = "1.18.0"
+element_call = "0.30.2"
 
 [libraries]
 compose_bom = { module = "androidx.compose:compose-bom", version.ref = "compose_bom" }
@@ -33,6 +35,8 @@ camera_lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = 
 camera_view = { module = "androidx.camera:camera-view", version.ref = "camera" }
 zxing_core = { module = "com.google.zxing:core", version.ref = "zxing" }
 matrix_sdk = { module = "org.matrix.rustcomponents:sdk-android", version.ref = "matrix_sdk" }
+webkit = { module = "androidx.webkit:webkit", version.ref = "webkit" }
+element_call_embedded = { module = "io.element.android:element-call-embedded", version.ref = "element_call" }
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
 junit = { module = "junit:junit", version.ref = "junit" }
 

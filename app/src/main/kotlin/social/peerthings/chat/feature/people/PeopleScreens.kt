@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.PersonAdd
@@ -40,6 +41,7 @@ import social.peerthings.chat.core.model.Person
 import social.peerthings.chat.ui.components.Avatar
 import social.peerthings.chat.ui.components.BigButton
 import social.peerthings.chat.ui.components.ErrorText
+import social.peerthings.chat.ui.components.CodeText
 import social.peerthings.chat.ui.components.QrCode
 import social.peerthings.chat.ui.components.SimpleScreen
 
@@ -142,13 +144,24 @@ fun PersonRow(p: Person, onClick: () -> Unit, trailing: @Composable () -> Unit =
 }
 
 @Composable
-fun PersonScreen(person: Person, isBlocked: Boolean, busy: Boolean, onMessage: () -> Unit, onBlock: () -> Unit, onBack: () -> Unit) {
+fun PersonScreen(
+    person: Person, isBlocked: Boolean, busy: Boolean, onMessage: () -> Unit, onBlock: () -> Unit, onBack: () -> Unit,
+    verified: Boolean? = null, onVerify: () -> Unit = {},
+) {
     SimpleScreen("", onBack) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Avatar(person.name, person.avatarUrl, size = 160.dp)
             Text(person.name, style = MaterialTheme.typography.headlineLarge, textAlign = TextAlign.Center)
+            social.peerthings.chat.feature.verify.TrustBadge(verified)
         }
         BigButton("Message", onMessage, icon = Icons.AutoMirrored.Filled.Chat, busy = busy, enabled = !isBlocked)
+        if (verified == false) {
+            BigButton("Verify ${person.name.substringBefore(' ')}", onVerify, icon = Icons.Filled.VerifiedUser, outlined = true)
+            Text(
+                "Compare seven emoji with ${person.name.substringBefore(' ')} on a call or in person, to make sure nobody is listening in between you.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         BigButton(if (isBlocked) "Unblock" else "Block", onBlock, icon = Icons.Filled.Block, outlined = true)
         if (isBlocked) Text("You've blocked ${person.name}. You won't see their messages.", style = MaterialTheme.typography.bodyLarge)
     }
@@ -164,6 +177,11 @@ fun MyCodeScreen(name: String, avatarUrl: String?, link: String, onBack: () -> U
             Text(
                 "Let someone scan this with PeerChat (People → Scan a code) to start a chat with you.",
                 style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center,
+            )
+            CodeText(link)
+            Text(
+                "The code is just your PeerChat address, so the app knows who to start a chat with. It doesn't contain your password or messages, and it only works for people on your group's network.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

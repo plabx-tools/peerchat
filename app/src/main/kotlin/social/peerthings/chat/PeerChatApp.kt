@@ -27,9 +27,11 @@ class PeerChatApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        social.peerthings.chat.ui.Files.clearOpened(this)
         accounts = AccountService(this, SessionStore(SecureStore(this)))
         prefs = Prefs(this)
         notifier = Notifier(this, prefs)
+        notifier.onRing = { nav.ringing.value = it }
         // Start syncing whenever an account is open; stop notifications when it's closed.
         scope.launch {
             accounts.session.collect { s ->

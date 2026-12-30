@@ -91,6 +91,9 @@ dependencies {
     implementation(libs.camera.view)
     implementation(libs.zxing.core)
     implementation(libs.matrix.sdk)
+    // Calls: Element Call (AGPL-3.0) runs from inside the APK in a WebView, so no outside call website is used.
+    implementation(libs.element.call.embedded)
+    implementation(libs.webkit)
     implementation(variantOf(libs.jna) { artifactType("aar") })
     debugImplementation(libs.compose.ui.tooling)
 

@@ -24,6 +24,10 @@ sealed interface Screen {
     data object SafetyCard : Screen
     data object Devices : Screen
     data object Blocked : Screen
+    /** A call in this chat. [join] joins one that's already going. */
+    data class Call(val roomId: String, val video: Boolean, val join: Boolean) : Screen
+    /** Emoji verification with a person (an empty userId means "answer the request someone sent"). */
+    data class Verify(val userId: String, val name: String) : Screen
 }
 
 enum class Tab(val label: String) { Chats("Chats"), People("People"), Settings("Settings") }

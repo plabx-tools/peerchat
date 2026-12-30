@@ -25,11 +25,16 @@ import social.peerthings.chat.core.matrix.MatrixSession
 class Notifier(private val context: Context, private val prefs: Prefs) {
     private var job: Job? = null
     private val lastUnread = HashMap<String, Int>()
+    private val lastCall = HashMap<String, Boolean>()
+    /** Called with the room that's ringing on this phone, or null when it stops. */
+    var onRing: (String?) -> Unit = {}
+    private var ringingRoom: String? = null
     @Volatile var inForeground = false
 
     fun watch(scope: CoroutineScope, session: MatrixSession) {
         job?.cancel()
         lastUnread.clear()
+        lastCall.clear()
         createChannels()
         job = scope.launch {
             var first = true
@@ -42,13 +47,42 @@ class Notifier(private val context: Context, private val prefs: Prefs) {
                         show(c.roomId, if (c.isInvite) "${c.inviterName ?: c.name} invited you to chat" else if (c.isDirect) "New message from ${c.name}" else "New message in ${c.name}")
                     }
                 }
+                calls(chats, first)
                 first = false
+            }
+        }
+    }
+
+    /**
+     * A call starting in a private chat rings this phone; in a group it's a quiet "call started" note. Ringing stops
+     * when the call ends or this account joins it (from this phone or another).
+     */
+    private fun calls(chats: List<social.peerthings.chat.core.model.ChatSummary>, first: Boolean) {
+        for (c in chats) {
+            val active = c.callActive && !c.inCall && !c.isInvite
+            val before = lastCall[c.roomId]
+            lastCall[c.roomId] = active
+            val started = active && before == false || (active && before == null && !first)
+            if (started) {
+                if (c.isDirect) {
+                    ringingRoom = c.roomId
+                    onRing(c.roomId)
+                    if (prefs.notifications) social.peerthings.chat.core.call.Calls.showIncoming(context, c.roomId, c.name)
+                } else if (!inForeground && prefs.notifications) {
+                    social.peerthings.chat.core.call.Calls.showStarted(context, c.roomId, c.name)
+                }
+            }
+            if (!active && ringingRoom == c.roomId) {
+                ringingRoom = null
+                onRing(null)
+                social.peerthings.chat.core.call.Calls.cancelIncoming(context)
             }
         }
     }
 
     fun stop() {
         job?.cancel(); job = null
+        ringingRoom = null
         NotificationManagerCompat.from(context).cancelAll()
     }
 

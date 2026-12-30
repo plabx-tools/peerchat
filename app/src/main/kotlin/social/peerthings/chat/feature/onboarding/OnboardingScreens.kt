@@ -27,6 +27,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -154,11 +158,29 @@ fun NotificationsScreen(onAllow: () -> Unit, onSkip: () -> Unit) {
 data class RestoreState(val phrase: String = "", val busy: Boolean = false, val error: String? = null)
 
 @Composable
-fun RestoreScreen(hasCard: Boolean, state: RestoreState, onScanCard: () -> Unit, onPhrase: (String) -> Unit, onSignIn: () -> Unit, onBack: () -> Unit) {
+fun RestoreScreen(
+    hasCard: Boolean, state: RestoreState, onScanCard: () -> Unit, onPhrase: (String) -> Unit, onSignIn: () -> Unit, onBack: () -> Unit,
+    onCardText: (String) -> Unit = {},
+) {
+    var typing by rememberSaveable { mutableStateOf(false) }
+    var cardText by rememberSaveable { mutableStateOf("") }
     SimpleScreen("Use my safety card", onBack) {
-        Text("Your safety card has a QR code and six words. You need both.", style = MaterialTheme.typography.bodyLarge)
+        Text("You need two things: the code on your safety card, and your six-word safety phrase.", style = MaterialTheme.typography.bodyLarge)
         if (!hasCard) {
             BigButton("Scan the code on my card", onScanCard, icon = Icons.Filled.QrCodeScanner)
+            if (!typing) BigButton("Type the text from my card instead", { typing = true }, outlined = true)
+            else {
+                OutlinedTextField(
+                    value = cardText,
+                    onValueChange = { cardText = it },
+                    label = { Text("Text under the code (starts with peerchat://card)") },
+                    textStyle = MaterialTheme.typography.bodyLarge,
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                ErrorText(state.error)
+                BigButton("Use this text", { onCardText(cardText) }, enabled = cardText.isNotBlank())
+            }
         } else {
             Text("Card scanned. Now type the six words.", style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(

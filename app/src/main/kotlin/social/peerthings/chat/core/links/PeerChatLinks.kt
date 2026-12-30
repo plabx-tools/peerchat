@@ -37,7 +37,8 @@ sealed interface PeerChatLink {
 
         fun isUserId(s: String) = Regex("^@[a-z0-9._=\\-/+]+:[A-Za-z0-9.\\-]+(:[0-9]+)?$").matches(s)
 
-        private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+        /** Encodes a value, but leaves @ and : readable so the link can be read (and typed) by people. */
+        private fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("%40", "@").replace("%3A", ":")
 
         private fun query(raw: String?): Map<String, String> =
             raw.orEmpty().split('&').filter { '=' in it }.associate {

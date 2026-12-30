@@ -72,6 +72,8 @@ fun SignedIn(app: PeerChatApp, session: MatrixSession, screen: Screen) {
         Screen.Home -> HomeRoute(app, session)
         Screen.NotificationsOptIn -> NotificationsOptInRoute(app)
         is Screen.Chat -> ChatRoute(app, session, screen.roomId)
+        is Screen.Call -> CallRoute(app, session, screen.roomId, screen.video, screen.join)
+        is Screen.Verify -> VerifyRoute(app, session, screen.userId, screen.name)
         is Screen.Person -> PersonRoute(app, session, screen.userId)
         Screen.MyCode -> {
             val profile by session.profile.collectAsState()
@@ -261,7 +263,11 @@ private fun ChatRoute(app: PeerChatApp, session: MatrixSession, roomId: String) 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val picker = LocalPhotoPicker.current
+    val filePicker = LocalFilePicker.current
+    val calls = LocalCallStarter.current
     val timeline = remember(roomId) { session.openTimeline(roomId) }
+    val encryption by timeline.encryption.collectAsState()
+    val identityWarnings by timeline.identityWarnings.collectAsState()
     DisposableEffect(timeline) { onDispose { timeline.close() } }
     val items by timeline.items.collectAsState()
     val name by timeline.name.collectAsState()
@@ -287,6 +293,10 @@ private fun ChatRoute(app: PeerChatApp, session: MatrixSession, roomId: String) 
             items = items,
             draft = draft,
             replyTo = replyTo,
+            encryption = encryption,
+            callActive = summary?.callActive == true,
+            inCall = summary?.inCall == true,
+            identityWarnings = identityWarnings,
         ),
         object : ChatActions {
             override fun back() { nav.pop() }
@@ -301,6 +311,35 @@ private fun ChatRoute(app: PeerChatApp, session: MatrixSession, roomId: String) 
             override fun pickPhoto() {
                 val reply = replyTo?.eventId
                 picker.pick(1600) { jpeg -> replyTo = null; act { timeline.sendImage(jpeg.bytes, jpeg.width, jpeg.height, reply) } }
+            }
+            override fun pickFile() {
+                val reply = replyTo?.eventId
+                filePicker.pick { uri ->
+                    replyTo = null
+                    act {
+                        val f = Files.copyForUpload(context, uri)
+                        try { timeline.sendFile(f.file.path, f.mimetype, f.size, reply) } finally { f.file.delete() }
+                    }
+                }
+            }
+            override fun openFile(message: ChatItem.Message) {
+                val body = message.body as? MessageBody.File ?: return
+                val media = body.mediaJson ?: return
+                Toast.makeText(context, "Opening ${body.name}…", Toast.LENGTH_SHORT).show()
+                act {
+                    val mime = body.mimetype ?: Files.mimeFor(body.name)
+                    val file = Files.openedFile(context, body.name)
+                    session.downloadFile(media, file.name, mime, file)
+                    Files.open(context, file, mime)
+                }
+            }
+            override fun turnOnEncryption() { act { timeline.turnOnEncryption() } }
+            override fun call(video: Boolean) { calls.start(roomId, video, join = summary?.callActive == true) }
+            override fun joinCall() { calls.start(roomId, false, join = true) }
+            override fun acceptIdentity(userId: String) { act { session.acceptNewIdentity(userId); timeline.dismissIdentityWarning(userId) } }
+            override fun verifyPerson(userId: String) {
+                val w = identityWarnings.firstOrNull { it.userId == userId }
+                nav.push(Screen.Verify(userId, w?.name ?: "them"))
             }
             override fun reply(message: ChatItem.Message?) { replyTo = message }
             override fun react(message: ChatItem.Message, key: String) { act { timeline.react(message, key) } }
@@ -323,6 +362,9 @@ private fun PersonRoute(app: PeerChatApp, session: MatrixSession, userId: String
     val scope = rememberCoroutineScope()
     var person by remember(userId) { mutableStateOf(Person(userId, "", null)) }
     var blocked by remember(userId) { mutableStateOf(false) }
+    var verified by remember(userId) { mutableStateOf<Boolean?>(null) }
+    // Refresh when coming back from verifying.
+    LaunchedEffect(userId, nav.top) { verified = session.isVerified(userId) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(userId) {
         person = runCatching { session.person(userId) }.getOrDefault(person)
@@ -347,6 +389,8 @@ private fun PersonRoute(app: PeerChatApp, session: MatrixSession, userId: String
             }
         },
         onBack = { nav.pop() },
+        verified = verified,
+        onVerify = { nav.push(Screen.Verify(userId, person.name.ifBlank { "them" })) },
     )
 }
 
@@ -435,4 +479,28 @@ private fun DevicesRoute(app: PeerChatApp, session: MatrixSession) {
     DevicesScreen(devices, error, onRemove = { d ->
         scope.launch { runCatching { session.removeDevice(d.id) }.onFailure { e -> error = friendly(e) }; load() }
     }, onBack = { app.nav.pop() })
+}
+
+
+// ---- Verification --------------------------------------------------------------------------------------------
+
+@Composable
+private fun VerifyRoute(app: PeerChatApp, session: MatrixSession, userId: String, name: String) {
+    val nav = app.nav
+    val scope = rememberCoroutineScope()
+    val step by session.verification.collectAsState()
+    val shownName = (step as? social.peerthings.chat.core.model.VerifyStep.Incoming)?.name ?: name
+    fun close() { session.clearVerification(); nav.pop() }
+    social.peerthings.chat.feature.verify.VerifyScreen(
+        shownName, step,
+        onStart = { scope.launch { session.startVerification(userId, name) } },
+        onAccept = { scope.launch { session.acceptVerification() } },
+        onMatch = { match -> scope.launch { session.confirmEmojis(match) } },
+        onCancel = {
+            val s = step
+            if (s is social.peerthings.chat.core.model.VerifyStep.Done || s is social.peerthings.chat.core.model.VerifyStep.Stopped) close()
+            else scope.launch { session.cancelVerification(); nav.pop() }
+        },
+        onDone = { close() },
+    )
 }

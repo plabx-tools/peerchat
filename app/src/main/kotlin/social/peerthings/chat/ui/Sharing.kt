@@ -38,10 +38,12 @@ object Sharing {
         c.drawText(server, w / 2f, 300f, small)
         val qr = qrBitmap(link)
         c.drawBitmap(qr, null, Rect(200, 360, 1000, 1160), null)
-        c.drawText("To sign in on a new phone: open PeerChat,", w / 2f, 1260f, small)
-        c.drawText("tap “I have a safety card”, scan this code,", w / 2f, 1310f, small)
-        c.drawText("then type your six-word safety phrase.", w / 2f, 1360f, small)
-        c.drawText("Keep your phrase somewhere else, not with this card.", w / 2f, 1460f, small)
+        val mono = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF222222.toInt(); textSize = 30f; typeface = Typeface.MONOSPACE; textAlign = Paint.Align.CENTER }
+        link.chunked(52).take(3).forEachIndexed { i, line -> c.drawText(line, w / 2f, 1205f + i * 38f, mono) }
+        c.drawText("Lost or new phone? This card gets you back in.", w / 2f, 1345f, small)
+        c.drawText("Open PeerChat, tap “I have my safety card”, scan this", w / 2f, 1395f, small)
+        c.drawText("code (or type the text above), then your six-word phrase.", w / 2f, 1445f, small)
+        c.drawText("Keep your phrase somewhere else, not with this card.", w / 2f, 1530f, small)
 
         val dir = File(context.cacheDir, "shared").apply { mkdirs() }
         val file = File(dir, "peerchat-safety-card.png")

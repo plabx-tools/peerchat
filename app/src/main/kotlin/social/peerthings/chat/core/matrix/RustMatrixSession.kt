@@ -18,6 +18,28 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.matrix.rustcomponents.sdk.Client
+import org.matrix.rustcomponents.sdk.AuthData
+import org.matrix.rustcomponents.sdk.AuthDataPasswordDetails
+import org.matrix.rustcomponents.sdk.ClientProperties
+import org.matrix.rustcomponents.sdk.CrossSigningResetAuthType
+import org.matrix.rustcomponents.sdk.SessionVerificationController
+import org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate
+import org.matrix.rustcomponents.sdk.SessionVerificationData
+import org.matrix.rustcomponents.sdk.SessionVerificationRequestDetails
+import social.peerthings.chat.core.model.VerifyStep
+import org.matrix.rustcomponents.sdk.WidgetCapabilities
+import org.matrix.rustcomponents.sdk.WidgetCapabilitiesProvider
+import org.matrix.rustcomponents.sdk.generateWebviewUrl
+import org.matrix.rustcomponents.sdk.getElementCallRequiredPermissions
+import org.matrix.rustcomponents.sdk.makeWidgetDriver
+import org.matrix.rustcomponents.sdk.newVirtualElementCallWidget
+import uniffi.matrix_sdk.EncryptionSystem
+import uniffi.matrix_sdk.HeaderStyle
+import uniffi.matrix_sdk.Intent
+import uniffi.matrix_sdk.NotificationType
+import uniffi.matrix_sdk.VirtualElementCallWidgetConfig
+import uniffi.matrix_sdk.VirtualElementCallWidgetProperties
+import social.peerthings.chat.core.call.Calls
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
 import org.matrix.rustcomponents.sdk.EnableRecoveryProgress
 import org.matrix.rustcomponents.sdk.EnableRecoveryProgressListener
@@ -88,6 +110,9 @@ class RustMatrixSession(
     override suspend fun start() {
         if (syncService != null) return
         scope.launch { loadProfile() }
+        // Accounts made before signing keys were created at sign-up get them now (no-op if they exist).
+        scope.launch { runCatching { ensureIdentity() } }
+        watchVerification()
         refreshJob = scope.launch {
             for (u in refresh) {
                 rebuildChats()
@@ -164,6 +189,8 @@ class RustMatrixSession(
             isInvite = isInvite,
             inviterName = info.inviter?.let { it.displayName ?: localName(it.userId) },
             memberCount = info.joinedMembersCount.toInt(),
+            callActive = info.hasRoomCall,
+            inCall = myUserId in info.activeRoomCallParticipants,
         )
     }
 
@@ -291,6 +318,162 @@ class RustMatrixSession(
     override suspend fun mediaThumbnail(mediaJson: String, sizePx: Int): ByteArray? = runCatching {
         MediaSource.fromJson(mediaJson).use { client.getMediaThumbnail(it, sizePx.toULong(), sizePx.toULong(), false) }
     }.getOrNull()
+
+    override suspend fun downloadFile(mediaJson: String, name: String, mimetype: String, into: java.io.File) {
+        into.parentFile?.mkdirs()
+        MediaSource.fromJson(mediaJson).use { source ->
+            client.getMediaFile(source, name, mimetype, false, into.parentFile?.path, null).use { handle ->
+                if (!handle.persist(into.path)) java.io.File(handle.path()).copyTo(into, overwrite = true)
+            }
+        }
+    }
+
+    // ---- Trust -------------------------------------------------------------------------------------------------
+
+    override suspend fun ensureIdentity() {
+        val encryption = client.encryption()
+        if (encryption.userIdentity(myUserId, true) != null) return
+        // No signing keys yet (a token sign-up doesn't create them): make them, proving it's us with the password.
+        val handle = encryption.resetIdentity() ?: return
+        when (val auth = handle.authType()) {
+            // The server asks for the password, within the sign-in session it started for this change.
+            is CrossSigningResetAuthType.Uiaa -> handle.reset(
+                AuthData.Password(AuthDataPasswordDetails(identifier = myUserId, password = callbacks.currentPassword(), session = auth.info.session))
+            )
+            else -> handle.cancel()
+        }
+    }
+
+    override suspend fun isVerified(userId: String): Boolean? =
+        runCatching { client.encryption().userIdentity(userId, true)?.isVerified() }.getOrNull()
+
+    override suspend fun acceptNewIdentity(userId: String) {
+        val identity = client.encryption().userIdentity(userId, true) ?: return
+        if (identity.hasVerificationViolation()) identity.withdrawVerification() else identity.pin()
+    }
+
+    private val _verification = MutableStateFlow<VerifyStep>(VerifyStep.Idle)
+    override val verification: StateFlow<VerifyStep> = _verification
+    private var verifyName = ""
+    private var verifier: SessionVerificationController? = null
+
+    /** One controller per session; it reports progress through this delegate, for flows we start and ones we receive. */
+    private suspend fun controller(): SessionVerificationController = verifier ?: client.getSessionVerificationController().also { c ->
+        verifier = c
+        c.setDelegate(object : SessionVerificationControllerDelegate {
+            override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) {
+                verifyName = details.senderProfile.displayName?.takeIf { it.isNotBlank() } ?: localName(details.senderProfile.userId)
+                callScope.launch {
+                    runCatching { c.acknowledgeVerificationRequest(details.senderProfile.userId, details.flowId) }
+                    _verification.value = VerifyStep.Incoming(details.senderProfile.userId, verifyName)
+                }
+            }
+            override fun didAcceptVerificationRequest() {
+                // The other person said yes to our request: start comparing emoji.
+                callScope.launch { runCatching { c.startSasVerification() }.onFailure { failed() } }
+            }
+            override fun didStartSasVerification() { _verification.value = VerifyStep.Waiting(verifyName) }
+            override fun didReceiveVerificationData(data: SessionVerificationData) {
+                _verification.value = when (data) {
+                    is SessionVerificationData.Emojis -> VerifyStep.Emojis(verifyName, data.emojis.map { it.symbol() to it.description() })
+                    else -> VerifyStep.Stopped("This kind of check isn't supported. Try again from PeerChat on both phones.")
+                }
+            }
+            override fun didFinish() { _verification.value = VerifyStep.Done(verifyName) }
+            override fun didCancel() { if (_verification.value !is VerifyStep.Done) _verification.value = VerifyStep.Stopped("The check was stopped. Nothing changed.") }
+            override fun didFail() { failed() }
+        })
+    }
+
+    private fun failed() { _verification.value = VerifyStep.Stopped("The check didn't finish. Nothing changed. You can try again.") }
+
+    /** Listen for verification requests from others as soon as the session starts. */
+    private fun watchVerification() { callScope.launch { runCatching { controller() } } }
+
+    override suspend fun startVerification(userId: String, name: String) {
+        verifyName = name
+        _verification.value = VerifyStep.Waiting(name)
+        runCatching { controller().requestUserVerification(userId) }.onFailure { failed() }
+    }
+
+    override suspend fun acceptVerification() {
+        _verification.value = VerifyStep.Waiting(verifyName)
+        runCatching { controller().acceptVerificationRequest() }.onFailure { failed() }
+    }
+
+    override suspend fun confirmEmojis(match: Boolean) {
+        val c = controller()
+        if (match) {
+            _verification.value = VerifyStep.Confirmed(verifyName)
+            runCatching { c.approveVerification() }.onFailure { failed() }
+        } else {
+            runCatching { c.declineVerification() }
+            _verification.value = VerifyStep.Stopped("The emoji didn't match, so $verifyName was not verified. Don't trust messages that seem odd, and check again in person.")
+        }
+    }
+
+    override suspend fun cancelVerification() {
+        runCatching { controller().cancelVerification() }
+        _verification.value = VerifyStep.Idle
+    }
+
+    override fun clearVerification() { _verification.value = VerifyStep.Idle }
+
+    // ---- Calls -------------------------------------------------------------------------------------------------
+
+    override suspend fun openCall(roomId: String, video: Boolean, join: Boolean, darkTheme: Boolean): CallWidget {
+        val room = client.getRoom(roomId) ?: error("Chat not found")
+        val direct = room.roomInfo().isDirect
+        val intent = when {
+            direct && join -> if (video) Intent.JOIN_EXISTING_DM else Intent.JOIN_EXISTING_DM_VOICE
+            direct -> if (video) Intent.START_CALL_DM else Intent.START_CALL_DM_VOICE
+            join -> Intent.JOIN_EXISTING
+            else -> Intent.START_CALL
+        }
+        val settings = newVirtualElementCallWidget(
+            VirtualElementCallWidgetProperties(
+                elementCallUrl = Calls.EMBEDDED_URL,
+                widgetId = java.util.UUID.randomUUID().toString(),
+                // Each person's media is encrypted with their own key, shared only with the people in the call.
+                encryption = EncryptionSystem.PerParticipantKeys,
+            ),
+            VirtualElementCallWidgetConfig(
+                intent = intent,
+                skipLobby = direct,
+                header = HeaderStyle.NONE,
+                hideHeader = true,
+                preload = false,
+                appPrompt = false,
+                confineToRoom = true,
+                hideScreensharing = true,
+                controlledAudioDevices = false,
+                // Ring the other phone in a private chat; just let a group know a call has started.
+                sendNotificationType = if (join) null else if (direct) NotificationType.RING else NotificationType.NOTIFICATION,
+            ),
+        )
+        val url = generateWebviewUrl(
+            settings, room,
+            ClientProperties(clientId = "social.peerthings.chat", languageTag = java.util.Locale.getDefault().toLanguageTag(), theme = if (darkTheme) "dark" else "light"),
+        )
+        val pair = makeWidgetDriver(settings)
+        val deviceId = client.deviceId()
+        val job = callScope.launch {
+            runCatching {
+                pair.driver.run(room, object : WidgetCapabilitiesProvider {
+                    override suspend fun acquireCapabilities(capabilities: WidgetCapabilities): WidgetCapabilities =
+                        getElementCallRequiredPermissions(myUserId, deviceId)
+                })
+            }
+        }
+        return object : CallWidget {
+            override val url = url
+            override fun send(message: String) = pair.handle.send(message)
+            override suspend fun receive(): String? = pair.handle.recv()
+            override fun close() { job.cancel() }
+        }
+    }
+
+    private val callScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
 
     // ---- Admin -------------------------------------------------------------------------------------------------
 

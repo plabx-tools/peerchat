@@ -16,6 +16,12 @@ class Nav {
     val incoming = MutableStateFlow<PeerChatLink?>(null)
     /** A chat to open, from tapping a notification. */
     val openRoom = MutableStateFlow<String?>(null)
+    /** A private chat whose call is ringing on this phone, or null. */
+    val ringing = MutableStateFlow<String?>(null)
+    /** A call to answer, from the incoming-call notification: room ID and whether to turn the camera on. */
+    val answer = MutableStateFlow<Pair<String, Boolean>?>(null)
+    /** Bumped when "Hang up" is tapped in the call notification. */
+    val hangUp = MutableStateFlow(0)
 
     val top: Screen? get() = stack.lastOrNull()
 

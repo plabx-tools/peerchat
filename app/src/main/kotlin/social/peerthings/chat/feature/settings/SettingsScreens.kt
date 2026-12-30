@@ -54,6 +54,7 @@ import social.peerthings.chat.feature.people.PersonRow
 import social.peerthings.chat.ui.components.Avatar
 import social.peerthings.chat.ui.components.BigButton
 import social.peerthings.chat.ui.components.ErrorText
+import social.peerthings.chat.ui.components.CodeText
 import social.peerthings.chat.ui.components.QrCode
 import social.peerthings.chat.ui.components.SimpleScreen
 import social.peerthings.chat.ui.components.shortTime
@@ -129,7 +130,7 @@ fun SettingsScreen(state: SettingsState, actions: SettingsActions) {
             Item("Delete my account", Icons.Filled.DeleteForever, warn = true, onClick = actions::deleteAccount)
         }
         Text(
-            "PeerChat ${state.version} · Messages are end-to-end encrypted.",
+            "PeerChat ${state.version} · Messages and calls are end-to-end encrypted.\nCalls use Element Call (AGPL-3.0, github.com/element-hq/element-call).",
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp),
         )
@@ -286,6 +287,11 @@ fun PhraseWords(phrase: String) {
 @Composable
 fun SafetyCardScreen(name: String, server: String, link: String, onShare: () -> Unit, onBack: () -> Unit) {
     SimpleScreen("Safety card", onBack) {
+        Text("Your way back in", style = MaterialTheme.typography.titleLarge)
+        Text(
+            "If you lose your phone, break it or get a new one, this card and your six-word safety phrase get you back into your account, with your chats and old messages.",
+            style = MaterialTheme.typography.bodyLarge,
+        )
         Card(shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
             Column(Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("PeerChat safety card", style = MaterialTheme.typography.titleLarge)
@@ -294,8 +300,19 @@ fun SafetyCardScreen(name: String, server: String, link: String, onShare: () -> 
                 Text("Scan this on a new phone, then type your safety phrase.", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
             }
         }
+        CodeText(link, label = "The card's code as text")
         Text(
-            "The card alone can't open your account: it also needs your safety phrase. Keep the two in different places.",
+            "It says which network you're on and which account is yours. It's like a username: it isn't a password.",
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text("On a new phone", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "1. Install PeerChat and tap “I have my safety card”.\n2. Scan this code, or type the text above.\n3. Type your six-word safety phrase.",
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        Text("Keep it safe", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Print it or save it somewhere other than this phone, like a printed copy at home. The card alone can't open your account: it also needs your safety phrase, so keep the two in different places.",
             style = MaterialTheme.typography.bodyLarge,
         )
         BigButton("Save or print the card", onShare, outlined = true)

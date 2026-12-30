@@ -12,6 +12,13 @@ import javax.imageio.ImageIO
 import org.junit.Test
 import social.peerthings.chat.core.links.PeerChatLink
 import social.peerthings.chat.core.model.ChatItem
+import social.peerthings.chat.feature.people.PersonScreen
+import social.peerthings.chat.core.model.IdentityWarning
+import social.peerthings.chat.core.model.VerifyStep
+import social.peerthings.chat.feature.verify.VerifyScreen
+import social.peerthings.chat.feature.settings.SafetyCardScreen
+import social.peerthings.chat.feature.call.IncomingCallScreen
+import social.peerthings.chat.core.model.Encryption
 import social.peerthings.chat.core.model.ChatSummary
 import social.peerthings.chat.core.model.MessageBody
 import social.peerthings.chat.core.model.MyProfile
@@ -60,11 +67,29 @@ class Snapshots {
     @Test fun chat() = shot("chat") { ChatScreen(chatState, NoChatActions, now = NOW) }
     @Test fun chatDark() = shot("chat_dark", dark = true) { ChatScreen(chatState, NoChatActions, now = NOW) }
 
+    @Test fun chatFile() = shot("chat_file") { ChatScreen(fileChatState, NoChatActions, now = NOW) }
+    @Test fun chatNotEncrypted() = shot("chat_not_encrypted") { ChatScreen(fileChatState.copy(name = "Old book club", items = fileChatState.items.take(3), encryption = Encryption.Off), NoChatActions, now = NOW) }
+
+    @Test fun chatCall() = shot("chat_call") { ChatScreen(chatState.copy(name = "Mary Lopez", isGroup = false, items = chatState.items.take(4), callActive = true), NoChatActions, now = NOW) }
+    @Test fun incomingCall() = shot("incoming_call") { IncomingCallScreen("Mary Lopez", null, {}, {}) }
+
+    @Test fun safetyCard() = shot("safety_card") { SafetyCardScreen("Rosa Delgado", "your group's network", PeerChatLink.card("your-network.example", "@rosa-delgado-k3f9:your-network.example"), {}, {}) }
+
+    @Test fun verifyEmojis() = shot("verify_emojis") {
+        VerifyScreen("Mary", VerifyStep.Emojis("Mary", listOf("🐶" to "Dog", "🔑" to "Key", "🌵" to "Cactus", "🎸" to "Guitar", "🚀" to "Rocket", "🍎" to "Apple", "🎈" to "Balloon")), {}, {}, {}, {}, {})
+    }
+    @Test fun verifyIntro() = shot("verify_intro") { VerifyScreen("Mary", VerifyStep.Idle, {}, {}, {}, {}, {}) }
+    @Test fun person() = shot("person") { PersonScreen(Person("@mary:x", "Mary Lopez", null), isBlocked = false, busy = false, onMessage = {}, onBlock = {}, onBack = {}, verified = false) }
+    @Test fun personVerified() = shot("person_verified") { PersonScreen(Person("@mary:x", "Mary Lopez", null), isBlocked = false, busy = false, onMessage = {}, onBlock = {}, onBack = {}, verified = true) }
+    @Test fun chatKeyChanged() = shot("chat_key_changed") {
+        ChatScreen(chatState.copy(name = "Mary Lopez", isGroup = false, items = chatState.items.take(4), identityWarnings = listOf(IdentityWarning("@mary:x", "Mary Lopez", wasVerified = false))), NoChatActions, now = NOW)
+    }
+
     @Test fun people() = shot("people") { home(Tab.People) }
 
     @Test fun settings() = shot("settings") { home(Tab.Settings) }
 
-    @Test fun myCode() = shot("my_code") { MyCodeScreen("Rosa Delgado", null, PeerChatLink.user("@rosa-delgado-k3f9:chat.example.org"), {}) }
+    @Test fun myCode() = shot("my_code") { MyCodeScreen("Rosa Delgado", null, PeerChatLink.user("@rosa-delgado-k3f9:your-network.example"), {}) }
 
     @Test fun safetyPhrase() = shot("safety_phrase") {
         SafetyPhraseScreen(
@@ -79,7 +104,7 @@ class Snapshots {
             Tab.Chats -> ChatsScreen(chats, {}, {}, {}, {}, now = NOW)
             Tab.People -> PeopleScreen(PeopleState(everyone = people, loading = false, isAdmin = true), {}, {}, {}, {}, {}, {})
             Tab.Settings -> SettingsScreen(
-                SettingsState(MyProfile("@rosa:chat.example.org", "Rosa Delgado", null), safetyPhraseSet = true, version = "0.1.0", serverName = "chat.example.org"),
+                SettingsState(MyProfile("@rosa:chat.example.org", "Rosa Delgado", null), safetyPhraseSet = true, version = "1.0.0", serverName = "your group's network"),
                 NoSettingsActions,
             )
         }
@@ -141,11 +166,38 @@ class Snapshots {
             draft = "",
         )
 
+        val fileChatState = ChatScreenState(
+            name = "Garden club",
+            avatarUrl = null,
+            isGroup = true,
+            items = listOf(
+                ChatItem.Day("d1", NOW - 40 * MIN),
+                msg("1", "Mary", false, 38, "Here's the planting plan for Saturday"),
+                ChatItem.Message(
+                    key = "f1", eventId = "\$f1", senderId = "@mary:x", senderName = "Mary", senderAvatarUrl = null, isMine = false,
+                    timestamp = NOW - 37 * MIN, body = MessageBody.File("Planting plan.pdf", "{}", "application/pdf", 842_000),
+                    reactions = listOf(Reaction("🙏", 2, false)),
+                ),
+                msg("2", "Rosa", true, 20, "Thanks! I've added the watering rota"),
+                ChatItem.Message(
+                    key = "f2", eventId = "\$f2", senderId = "@rosa:x", senderName = "Rosa", senderAvatarUrl = null, isMine = true,
+                    timestamp = NOW - 19 * MIN, body = MessageBody.File("Watering rota.xlsx", "{}", null, 24_000),
+                ),
+            ),
+        )
+
         object NoChatActions : ChatActions {
             override fun back() = Unit
             override fun draft(text: String) = Unit
             override fun send() = Unit
             override fun pickPhoto() = Unit
+            override fun pickFile() = Unit
+            override fun openFile(message: ChatItem.Message) = Unit
+            override fun turnOnEncryption() = Unit
+            override fun call(video: Boolean) = Unit
+            override fun joinCall() = Unit
+            override fun acceptIdentity(userId: String) = Unit
+            override fun verifyPerson(userId: String) = Unit
             override fun reply(message: ChatItem.Message?) = Unit
             override fun react(message: ChatItem.Message, key: String) = Unit
             override fun copy(message: ChatItem.Message) = Unit

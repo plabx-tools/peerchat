@@ -5,6 +5,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientBuilder
+import uniffi.matrix_sdk_crypto.CollectStrategy
+import uniffi.matrix_sdk_crypto.DecryptionSettings
+import uniffi.matrix_sdk_crypto.TrustRequirement
 import org.matrix.rustcomponents.sdk.LogLevel
 import org.matrix.rustcomponents.sdk.Session
 import org.matrix.rustcomponents.sdk.SlidingSyncVersion
@@ -88,6 +91,8 @@ class AccountService(private val context: Context, private val store: SessionSto
         )
         store.save(stored)
         val session = open(client, stored)
+        // Create this account's signing keys now, so its first phone is signed from the start.
+        runCatching { session.ensureIdentity() }
         runCatching { session.setDisplayName(displayName) }
         avatarJpeg?.let { runCatching { session.setAvatar(it) } }
         return session
@@ -153,6 +158,11 @@ class AccountService(private val context: Context, private val store: SessionSto
             .slidingSyncVersionBuilder(syncBuilder)
             .autoEnableCrossSigning(true)
             .autoEnableBackups(true)
+            // Message keys only go to devices their owner has signed (cross-signing). A device someone adds to an
+            // account on the server, without the owner's keys, gets nothing (MSC4153, "exclude insecure devices").
+            .roomKeyRecipientStrategy(CollectStrategy.IDENTITY_BASED_STRATEGY)
+            // ...and messages from unsigned devices aren't shown.
+            .decryptionSettings(DecryptionSettings(TrustRequirement.CROSS_SIGNED_OR_LEGACY))
         builder = if (isUrl) builder.homeserverUrl(server) else builder.serverNameOrHomeserverUrl(server)
         return builder.build()
     }

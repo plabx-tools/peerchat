@@ -31,7 +31,15 @@ class MainActivity : ComponentActivity() {
         intent ?: return
         intent.dataString?.let { PeerChatLink.parse(it) }?.let { app.nav.incoming.value = it }
         intent.getStringExtra(EXTRA_ROOM)?.let { app.nav.openRoom.value = it }
+        intent.getStringExtra(EXTRA_ANSWER)?.let {
+            social.peerthings.chat.core.call.Calls.cancelIncoming(this)
+            app.nav.ringing.value = null
+            app.nav.answer.value = it to false
+        }
     }
 
-    companion object { const val EXTRA_ROOM = "room" }
+    companion object {
+        const val EXTRA_ROOM = "room"
+        const val EXTRA_ANSWER = "answer"
+    }
 }

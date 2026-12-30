@@ -49,6 +49,20 @@ fun interface PhotoPicker {
 
 val LocalPhotoPicker = staticCompositionLocalOf<PhotoPicker> { PhotoPicker { _, _ -> } }
 
+/** Lets the person choose any document or file. */
+fun interface FilePicker {
+    fun pick(onPicked: (Uri) -> Unit)
+}
+
+val LocalFilePicker = staticCompositionLocalOf<FilePicker> { FilePicker { } }
+
+/** Starts or joins a call after asking for the microphone (and camera for video). */
+fun interface CallStarter {
+    fun start(roomId: String, video: Boolean, join: Boolean)
+}
+
+val LocalCallStarter = staticCompositionLocalOf<CallStarter> { CallStarter { _, _, _ -> } }
+
 /** Turns an error into a sentence for the screen. */
 fun friendly(e: Throwable): String {
     val m = e.message.orEmpty()
@@ -83,6 +97,40 @@ fun PeerChatRoot(app: PeerChatApp) {
         }
     }
 
+    // File picker shared by every screen.
+    var pendingFile by remember { mutableStateOf<((Uri) -> Unit)?>(null) }
+    val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        val p = pendingFile; pendingFile = null
+        if (uri != null && p != null) p(uri)
+    }
+    val filePicker = remember {
+        FilePicker { onPicked -> pendingFile = onPicked; fileLauncher.launch(arrayOf("*/*")) }
+    }
+
+    // Calls: ask for the microphone (and camera), then open the call screen.
+    var pendingCall by remember { mutableStateOf<Screen.Call?>(null) }
+    val callPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        val call = pendingCall; pendingCall = null
+        call ?: return@rememberLauncherForActivityResult
+        if (granted[Manifest.permission.RECORD_AUDIO] == true) nav.push(call.copy(video = call.video && granted[Manifest.permission.CAMERA] == true))
+        else Toast.makeText(context, "PeerChat needs the microphone for calls. You can allow it in Android Settings.", Toast.LENGTH_LONG).show()
+    }
+    val callStarter = remember {
+        CallStarter { roomId, video, join ->
+            if (nav.stack.any { it is Screen.Call }) return@CallStarter
+            pendingCall = Screen.Call(roomId, video, join)
+            callPermissions.launch(social.peerthings.chat.core.call.Calls.permissionsFor(video))
+        }
+    }
+    LaunchedEffect(ready) {
+        if (!ready) return@LaunchedEffect
+        nav.answer.collect { a ->
+            a ?: return@collect
+            nav.answer.value = null
+            if (app.accounts.session.value != null) callStarter.start(a.first, a.second, true)
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (nav.stack.isEmpty()) {
             val s = app.accounts.restore()
@@ -102,6 +150,7 @@ fun PeerChatRoot(app: PeerChatApp) {
         nav.incoming.collect { link ->
             link ?: return@collect
             nav.incoming.value = null
+            if (nav.stack.any { it is Screen.Call }) return@collect
             val signedIn = app.accounts.session.value != null
             when (link) {
                 is PeerChatLink.Join ->
@@ -117,7 +166,8 @@ fun PeerChatRoot(app: PeerChatApp) {
         nav.openRoom.collect { room ->
             room ?: return@collect
             nav.openRoom.value = null
-            if (app.accounts.session.value != null) { nav.reset(Screen.Home); nav.push(Screen.Chat(room)) }
+            // During a call the call screen stays on top: leaving it would end the call.
+            if (app.accounts.session.value != null && nav.stack.none { it is Screen.Call }) { nav.reset(Screen.Home); nav.push(Screen.Chat(room)) }
         }
     }
 
@@ -126,13 +176,40 @@ fun PeerChatRoot(app: PeerChatApp) {
     }
 
     val images = remember(session) { Images(session) }
-    CompositionLocalProvider(LocalImages provides images, LocalPhotoPicker provides picker) {
+    CompositionLocalProvider(LocalImages provides images, LocalPhotoPicker provides picker, LocalFilePicker provides filePicker, LocalCallStarter provides callStarter) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             val top = nav.top
             val s = session
             when {
                 !ready || top == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                isSignedInScreen(top) && s != null -> SignedIn(app, s, top)
+                isSignedInScreen(top) && s != null -> {
+                    SignedIn(app, s, top)
+                    // Someone asked to verify with you: offer to open the verification screen.
+                    val verify by s.verification.collectAsStateWithLifecycle()
+                    val incoming = verify as? social.peerthings.chat.core.model.VerifyStep.Incoming
+                    if (incoming != null && top !is Screen.Verify && top !is Screen.Call) {
+                        social.peerthings.chat.feature.verify.IncomingVerifyDialog(
+                            incoming.name,
+                            onOpen = { nav.push(Screen.Verify(incoming.userId, incoming.name)) },
+                            onDismiss = { scope.launch { s.cancelVerification() } },
+                        )
+                    }
+                    val ringing by nav.ringing.collectAsStateWithLifecycle()
+                    val room = ringing
+                    if (room != null && top !is Screen.Call) {
+                        val chats by s.chats.collectAsStateWithLifecycle()
+                        val chat = chats.firstOrNull { it.roomId == room }
+                        social.peerthings.chat.feature.call.IncomingCallScreen(
+                            chat?.name ?: "Someone", chat?.avatarUrl,
+                            onAnswer = { video ->
+                                social.peerthings.chat.core.call.Calls.cancelIncoming(context)
+                                nav.ringing.value = null
+                                callStarter.start(room, video, true)
+                            },
+                            onDecline = { social.peerthings.chat.core.call.Calls.cancelIncoming(context); nav.ringing.value = null },
+                        )
+                    }
+                }
                 isSignedInScreen(top) -> Box(Modifier.fillMaxSize())
                 else -> SignedOut(app, top)
             }
@@ -201,6 +278,12 @@ private fun SignedOut(app: PeerChatApp, screen: Screen) {
             RestoreScreen(
                 hasCard = screen.card != null, state = state,
                 onScanCard = { nav.push(Screen.ScanCard) },
+                onCardText = { text ->
+                    when (val link = PeerChatLink.parse(text)) {
+                        is PeerChatLink.Card -> nav.replace(Screen.Restore(link))
+                        else -> state = state.copy(error = "That text isn't from a PeerChat safety card. Check it and try again.")
+                    }
+                },
                 onPhrase = { state = state.copy(phrase = it, error = null) },
                 onSignIn = {
                     val card = screen.card ?: return@RestoreScreen

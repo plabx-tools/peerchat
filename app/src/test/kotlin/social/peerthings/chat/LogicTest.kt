@@ -33,6 +33,10 @@ class LinksTest {
         assertNull(PeerChatLink.parse("peerchat://u?id=not-a-user"))
         assertNull(PeerChatLink.parse("peerchat://card?s=&u=@a:b"))
         assertNull(PeerChatLink.parse("peerchat://somethingelse?x=1"))
+        // Links keep @ and : readable, and still parse back (old encoded links too).
+        assertEquals("peerchat://card?s=chat.example.org&u=@rosa:chat.example.org", PeerChatLink.card("chat.example.org", "@rosa:chat.example.org"))
+        assertEquals(PeerChatLink.Card("chat.example.org", "@rosa:chat.example.org"), PeerChatLink.parse(PeerChatLink.card("chat.example.org", "@rosa:chat.example.org")))
+        assertEquals(PeerChatLink.User("@rosa:chat.example.org"), PeerChatLink.parse("peerchat://u?id=%40rosa%3Achat.example.org"))
         assertNull(PeerChatLink.parse("not a link at all"))
     }
 }
