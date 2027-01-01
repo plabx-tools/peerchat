@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -17,14 +18,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Badge
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -37,6 +45,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,16 +55,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import social.peerthings.chat.core.model.Device
 import social.peerthings.chat.core.model.MyProfile
 import social.peerthings.chat.core.model.Person
+import social.peerthings.chat.core.update.Update
 import social.peerthings.chat.feature.people.PersonRow
 import social.peerthings.chat.ui.components.Avatar
 import social.peerthings.chat.ui.components.BigButton
 import social.peerthings.chat.ui.components.ErrorText
 import social.peerthings.chat.ui.components.CodeText
 import social.peerthings.chat.ui.components.QrCode
+import social.peerthings.chat.ui.components.ServerChoice
 import social.peerthings.chat.ui.components.SimpleScreen
 import social.peerthings.chat.ui.components.shortTime
 
@@ -66,7 +78,21 @@ data class SettingsState(
     val safetyPhraseSet: Boolean = false,
     val version: String = "",
     val serverName: String = "",
+    val update: UpdateCheck = UpdateCheck.Idle,
+    /** A server admin (set in the server panel) also gets the Admin section. */
+    val isAdmin: Boolean = false,
+    /** Every server this phone has an account on, the open one included. */
+    val servers: List<ServerChoice> = emptyList(),
 )
+
+/** Where "Check for updates" is up to. */
+sealed interface UpdateCheck {
+    data object Idle : UpdateCheck
+    data object Checking : UpdateCheck
+    data object UpToDate : UpdateCheck
+    data object Failed : UpdateCheck
+    data class Available(val update: Update) : UpdateCheck
+}
 
 interface SettingsActions {
     fun changePhoto()
@@ -80,13 +106,22 @@ interface SettingsActions {
     fun blocked()
     fun signOut()
     fun deleteAccount()
+    fun checkForUpdates()
+    /** Opens the APK for this phone (or the releases page) in the browser. */
+    fun download(update: Update)
+    fun whatsNew(update: Update)
+    fun invites()
+    fun switchServer(key: String)
+    fun addServer()
 }
 
-/** The Settings tab: three sections and nothing else. */
+/** The Settings tab: three sections, an Admin section for server admins, and About. */
 @Composable
 fun SettingsScreen(state: SettingsState, actions: SettingsActions) {
     var renaming by remember { mutableStateOf(false) }
     var confirmSignOut by remember { mutableStateOf(false) }
+    var showUpdate by remember { mutableStateOf<Update?>(null) }
+    LaunchedEffect(state.update) { (state.update as? UpdateCheck.Available)?.let { showUpdate = it.update } }
     Column(
         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -106,6 +141,13 @@ fun SettingsScreen(state: SettingsState, actions: SettingsActions) {
             Item("Change photo", Icons.Filled.PhotoCamera, onClick = actions::changePhoto)
             Divider()
             Item("My code", Icons.Filled.QrCode2, onClick = actions::myCode)
+        }
+        Section("Servers") {
+            state.servers.forEach { s ->
+                ServerItem(s) { actions.switchServer(s.key) }
+                Divider()
+            }
+            Item("Add a server", Icons.Filled.Add, detail = "Join another group with its invite", onClick = actions::addServer)
         }
         Section("Notifications") {
             Toggle("Notify me about new messages", Icons.Filled.Notifications, state.notifications, actions::notifications)
@@ -129,11 +171,36 @@ fun SettingsScreen(state: SettingsState, actions: SettingsActions) {
             Divider()
             Item("Delete my account", Icons.Filled.DeleteForever, warn = true, onClick = actions::deleteAccount)
         }
-        Text(
-            "PeerChat ${state.version} · Messages and calls are end-to-end encrypted.\nCalls use Element Call (AGPL-3.0, github.com/element-hq/element-call).",
-            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp),
-        )
+        if (state.isAdmin) Section("Admin") {
+            Item("Invites", Icons.Filled.PersonAdd, detail = "Let new people join this server", onClick = actions::invites)
+        }
+        Section("About") {
+            val u = state.update
+            Item(
+                if (u is UpdateCheck.Available) "Update to version ${u.update.version}" else "Check for updates",
+                Icons.Filled.SystemUpdate,
+                detail = when (u) {
+                    UpdateCheck.Idle -> "PeerChat ${state.version}"
+                    UpdateCheck.Checking -> "Checking…"
+                    UpdateCheck.UpToDate -> "PeerChat ${state.version} is the latest version"
+                    UpdateCheck.Failed -> "Couldn't check right now. Try again later."
+                    is UpdateCheck.Available -> "A new version is ready to download"
+                },
+                warn = u is UpdateCheck.Failed,
+                onClick = {
+                    when (u) {
+                        is UpdateCheck.Available -> showUpdate = u.update
+                        UpdateCheck.Checking -> Unit
+                        else -> actions.checkForUpdates()
+                    }
+                },
+            )
+            Divider()
+            Info("Private by design", Icons.Filled.Lock, "Messages and calls are end-to-end encrypted")
+            Divider()
+            Info("Calls use Element Call", Icons.Filled.Code, "Open source (AGPL-3.0)")
+        }
+        Spacer(Modifier.height(16.dp))
     }
     if (renaming) {
         var name by remember { mutableStateOf(state.profile.name) }
@@ -145,14 +212,35 @@ fun SettingsScreen(state: SettingsState, actions: SettingsActions) {
             dismissButton = { TextButton({ renaming = false }) { Text("Cancel") } },
         )
     }
+    showUpdate?.let { u ->
+        AlertDialog(
+            onDismissRequest = { showUpdate = null },
+            title = { Text("PeerChat ${u.version} is ready") },
+            text = {
+                Text(
+                    "Tap Download, then open the file when it finishes to install it. The first time, Android may ask you " +
+                        "to allow installs from your browser. Your chats and your account stay just as they are.",
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+            },
+            confirmButton = { TextButton({ showUpdate = null; actions.download(u) }) { Text("Download") } },
+            dismissButton = {
+                Row {
+                    TextButton({ actions.whatsNew(u) }) { Text("What's new") }
+                    TextButton({ showUpdate = null }) { Text("Not now") }
+                }
+            },
+        )
+    }
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
-            title = { Text("Sign out?") },
+            title = { Text(if (state.servers.size > 1) "Sign out of ${state.serverName}?" else "Sign out?") },
             text = {
                 Text(
-                    if (state.safetyPhraseSet) "You can sign in again with your safety card and safety phrase."
-                    else "You haven't set a safety phrase. If you sign out you won't be able to sign in again or read your messages.",
+                    (if (state.safetyPhraseSet) "You can sign in again with your safety card and safety phrase."
+                    else "You haven't set a safety phrase. If you sign out you won't be able to sign in again or read your messages.") +
+                        (if (state.servers.size > 1) " You stay signed in to your other servers." else ""),
                     style = MaterialTheme.typography.bodyLarge,
                 )
             },
@@ -190,6 +278,44 @@ private fun Item(text: String, icon: ImageVector, detail: String? = null, warn: 
             if (detail != null) Text(detail, style = MaterialTheme.typography.bodyMedium, color = if (warn) color else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.outline)
+    }
+}
+
+/** A server in the Servers section: tap another one to open it. */
+@Composable
+private fun ServerItem(s: ServerChoice, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(enabled = !s.open, onClick = onClick).heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(s.server, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val detail = when {
+                s.open -> "Open now"
+                s.unread == 1 -> "1 chat with something new"
+                s.unread > 1 -> "${s.unread} chats with something new"
+                else -> "Tap to switch"
+            }
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (s.open) Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+        else if (s.unread > 0) androidx.compose.material3.Badge { Text("${s.unread}") }
+        else Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.outline)
+    }
+}
+
+/** A row that only tells you something: no arrow, nothing to tap. */
+@Composable
+private fun Info(text: String, icon: ImageVector, detail: String) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(text, style = MaterialTheme.typography.bodyLarge)
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 

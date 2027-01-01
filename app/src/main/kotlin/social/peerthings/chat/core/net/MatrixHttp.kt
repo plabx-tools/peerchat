@@ -24,6 +24,8 @@ class MatrixHttp(private val baseUrl: String, private val accessToken: String? =
 
     suspend fun post(path: String, body: JsonObject): JsonObject = call("POST", path, body)
 
+    suspend fun delete(path: String): JsonObject = call("DELETE", path, null)
+
     /** Like [post], but a 401 reply (a user-interactive auth step) is returned instead of thrown. */
     suspend fun postAllow401(path: String, body: JsonObject): Pair<Int, JsonObject> = request("POST", path, body)
 

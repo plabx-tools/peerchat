@@ -80,12 +80,48 @@ the account created above.
 
 ### Invites
 
-An admin sees **Invite someone** at the top of the People tab. It makes a single-use invite that expires after 7 days
-and shows it as a QR code, or shares it as a `peerchat://join?...` link.
+Invites are one-person registration tokens with an expiry, shown as a QR code and a `peerchat://join?...` link. They're
+made in `matrix-panel` (Sign-up page), or in the app by a **server admin**:
 
-This uses Synapse's admin API (`/_synapse/admin/v1/registration_tokens/new`), so `/_synapse/admin/` must be reachable
-from the phone for that one button. If you keep the admin API private (recommended), make invites with
-`matrix-panel` instead. The QR code it shows works the same way.
+- Make someone a server admin in the panel's Users page. Next time they open Settings, an **Admin** section appears at
+  the bottom with **Invites**: make an invite (1, 3 or 7 days), send it, see the ones waiting to be used, cancel one.
+  Take admin away and the section disappears.
+- Sign-up itself is opened and closed only in the panel. While it's locked the panel deletes every invite within about
+  30 seconds; the app notices and tells the admin to ask for sign-up to be opened.
+- The app reaches Synapse's `/_synapse/admin/v1/registration_tokens` for this, so that one path must be published (it is
+  in `matrix-server`'s Caddyfile). Synapse refuses it to anyone who isn't a server admin, which is also how the app
+  decides whether to show the Admin section.
+
+A person's **My code** in the People tab is not an invite: it only holds their account, so someone already on the
+server can scan it to open their profile and start a chat.
+
+### More than one server
+
+One phone can be on several servers, with one account on each (one server per group, for example
+`alpha.boxi.io` and `tango.boxi.io`).
+- **Adding a server:** use **Settings → Servers → Add a server**, then scan that server's invite or use a safety card
+  from it. Opening an invite link while already signed in does the same. An invite for a server the phone is already
+  on is refused.
+- **Switching:** with two or more servers, the server's name sits at the top of the home screen. Tap it to switch.
+  A dot means another server has something new. Settings lists the servers too.
+- **Notifications:** every account stays signed in and syncs, so messages and calls arrive from all servers.
+  Notifications from a server that isn't open name it ("New message from Mary on tango.boxi.io"). Tapping one, or
+  answering a call, opens the right server first.
+- **Codes from other servers:** scanning someone's code from another of your servers opens that server and their card.
+- **Signing out or deleting the account:** this only affects the open server. The app moves on to another server if
+  there is one.
+- **Storage:** accounts are kept in the encrypted store as a list. A phone upgraded from 1.0.6 or older keeps its one
+  account.
+
+### Updates
+
+**Settings → Check for updates** asks GitHub for the latest release of `plabx-tools/peerchat` and compares its tag
+(`v1.0.4`) with the installed version. If it's newer, **Download** opens the APK for the phone's processor in the
+browser (or the releases page if there isn't one). It only checks when tapped; nothing runs in the background.
+
+To publish an update: raise `versionCode` and `versionName`, build with the same release key, make a GitHub release
+tagged `vX.Y.Z` (not a draft or pre-release, which the check skips), and attach the APKs named
+`peerchat-vX.Y.Z-<abi>.apk` (`arm64-v8a`, `armeabi-v7a`, `x86_64`).
 
 ## Calls
 
@@ -121,14 +157,12 @@ can start calls.
    keys:
      peerchat: "<a long random secret>"   # keep this out of git
    ```
-2. **MatrixRTC authorization service** ([lk-jwt-service](https://github.com/element-hq/lk-jwt-service)), for
-   example at `https://livekit.example.org/livekit/jwt`:
-   ```sh
-   LIVEKIT_URL=wss://livekit.example.org
-   LIVEKIT_KEY=peerchat
-   LIVEKIT_SECRET_FROM_FILE=/run/private/livekit_secret
-   LIVEKIT_FULL_ACCESS_HOMESERVERS=chat.example.org   # only your server's users can start calls
-   ```
+2. **MatrixRTC authorization service** ([lk-jwt-service](https://github.com/element-hq/lk-jwt-service)) 0.11 or
+   newer, with Synapse 1.167 or newer. It runs as a Synapse **application service**: Synapse forwards call-ticket
+   requests to it and it checks that the caller is in the room. Keep its legacy route public at
+   `https://livekit.example.org/livekit/jwt`, which the Element Call inside PeerChat uses. Follow its
+   `docs/deployment.md` ("Supporting older clients" included). A complete working setup (compose file, registration,
+   `matrix_rtc` transports, LiveKit webhook) is in `plabx-tools/matrix-server`.
 3. **Tell the app where calls go**: add `rtc_foci` to `https://chat.example.org/.well-known/matrix/client`:
    ```json
    {
@@ -241,4 +275,8 @@ them with made-up people.
   link; PeerChat doesn't change it.
 - Word list: [EFF short word list](https://www.eff.org/dice) (CC BY 3.0).
 - [matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) (Apache 2.0).
-- [Element X Android](https://github.com/element-hq/element-x-android) was read as a reference for using the SDK. No code was copied.
+- [Element X Android](https://github.com/element-hq/element-x-android) was read as a reference for using the SDK. One
+  file is copied from it: `org/rustls/platformverifier/CertificateVerifier.kt`, the Android side of the SDK's HTTPS
+  certificate checks ([rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), MIT, © 1Password
+  and Element; licence header kept). Element's copy leaves out certificate revocation checks, which also fail for
+  Let's Encrypt certificates since Let's Encrypt ended OCSP.

@@ -21,14 +21,40 @@ data class StoredSession(
     val folder: String,
 )
 
+/**
+ * The accounts on this phone, one for each server, and which one is open. Stored only in [SecureStore].
+ * Version 1.0.6 and older kept a single account under "session"; it's moved into the list the first time.
+ */
 class SessionStore(private val store: SecureStore) {
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun load(): StoredSession? = store.get(KEY)?.let { runCatching { json.decodeFromString<StoredSession>(it) }.getOrNull() }
+    fun loadAll(): List<StoredSession> {
+        store.get(LIST)?.let { text -> return runCatching { json.decodeFromString<List<StoredSession>>(text) }.getOrDefault(emptyList()) }
+        val old = store.get(OLD)?.let { runCatching { json.decodeFromString<StoredSession>(it) }.getOrNull() } ?: return emptyList()
+        write(listOf(old))
+        current = old.folder
+        store.put(OLD, null)
+        return listOf(old)
+    }
 
-    fun save(session: StoredSession) = store.put(KEY, json.encodeToString(session))
+    /** Adds the account, or updates it if it's already here (same [StoredSession.folder]). */
+    fun save(session: StoredSession) = write(loadAll().filter { it.folder != session.folder } + session)
 
-    fun clear() = store.put(KEY, null)
+    fun remove(folder: String) {
+        write(loadAll().filter { it.folder != folder })
+        if (current == folder) current = null
+    }
 
-    private companion object { const val KEY = "session" }
+    /** The folder of the account that's open. */
+    var current: String?
+        get() = store.get(CURRENT)
+        set(v) = store.put(CURRENT, v)
+
+    private fun write(list: List<StoredSession>) = store.put(LIST, json.encodeToString(list))
+
+    private companion object {
+        const val LIST = "sessions"
+        const val CURRENT = "current"
+        const val OLD = "session"
+    }
 }

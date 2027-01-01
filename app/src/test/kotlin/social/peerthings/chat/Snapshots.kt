@@ -31,6 +31,7 @@ import social.peerthings.chat.feature.chat.ChatScreenState
 import social.peerthings.chat.feature.chats.ChatsScreen
 import social.peerthings.chat.feature.onboarding.JoinScreen
 import social.peerthings.chat.feature.onboarding.JoinState
+import social.peerthings.chat.feature.onboarding.ScanScreen
 import social.peerthings.chat.feature.onboarding.WelcomeScreen
 import social.peerthings.chat.feature.people.MyCodeScreen
 import social.peerthings.chat.feature.people.PeopleScreen
@@ -41,6 +42,16 @@ import social.peerthings.chat.feature.settings.SettingsActions
 import social.peerthings.chat.feature.settings.SettingsScreen
 import social.peerthings.chat.feature.settings.SettingsState
 import social.peerthings.chat.ui.HomeFrame
+import social.peerthings.chat.ui.components.ServerChoice
+import social.peerthings.chat.core.update.Update
+import social.peerthings.chat.feature.settings.UpdateCheck
+import social.peerthings.chat.feature.admin.InvitesActions
+import social.peerthings.chat.feature.admin.InvitesScreen
+import social.peerthings.chat.feature.admin.InvitesState
+import social.peerthings.chat.core.model.Invite
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.requiredHeight
 import social.peerthings.chat.ui.Tab
 import social.peerthings.chat.ui.theme.PeerChatTheme
 
@@ -58,11 +69,28 @@ class Snapshots {
         paparazzi.snapshot(name) { PeerChatTheme(dark = dark) { content() } }
 
     @Test fun welcome() = shot("welcome") { WelcomeScreen({}, {}) }
+    @Test fun addServer() = shot("add_server") { WelcomeScreen({}, {}, onBack = {}) }
+
+    @Test fun pasteInvite() = shot("paste_invite") {
+        ScanScreen("Scan your invite", "Point the camera at the invite QR code you were sent.", null, {}, {},
+            pasteLabel = "Paste an invite link instead", pasteFieldLabel = "Invite link", startPasting = true, pasteTitle = "Paste your invite")
+    }
 
     @Test fun join() = shot("join") { JoinScreen(JoinState(name = "Rosa Delgado", checking = false, inviteOk = true), {}, {}, {}, {}) }
 
     @Test fun chats() = shot("chats") { home(Tab.Chats) }
     @Test fun chatsDark() = shot("chats_dark", dark = true) { home(Tab.Chats) }
+    @Test fun rooms() = shot("rooms") { home(Tab.Rooms) }
+    /** Signed in to three servers: the switcher at the top, with a dot for news on another server. */
+    @Test fun chatsServers() = shot("chats_servers") { home(Tab.Chats, servers) }
+    @Test fun settingsServers() = shot("settings_servers") {
+        SettingsScreen(
+            SettingsState(MyProfile("@rosa:riverside.example", "Rosa Delgado", null), safetyPhraseSet = true, version = "1.0.7",
+                serverName = "riverside.example", servers = servers),
+            NoSettingsActions,
+        )
+    }
+    @Test fun noRooms() = shot("no_rooms") { HomeFrame(Tab.Rooms, emptyMap(), {}) { ChatsScreen(emptyList(), {}, {}, {}, {}, now = NOW, rooms = true) } }
 
     @Test fun chat() = shot("chat") { ChatScreen(chatState, NoChatActions, now = NOW) }
     @Test fun chatDark() = shot("chat_dark", dark = true) { ChatScreen(chatState, NoChatActions, now = NOW) }
@@ -88,6 +116,27 @@ class Snapshots {
     @Test fun people() = shot("people") { home(Tab.People) }
 
     @Test fun settings() = shot("settings") { home(Tab.Settings) }
+    /** The bottom of Settings for a server admin: the Admin and About sections. */
+    @Test fun settingsAdmin() = shot("settings_admin") {
+        androidx.compose.foundation.layout.Box(
+            androidx.compose.ui.Modifier.fillMaxSize().wrapContentHeight(androidx.compose.ui.Alignment.Bottom, unbounded = true),
+        ) { androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.requiredHeight(androidx.compose.ui.unit.Dp(1500f))) { SettingsScreen(
+            SettingsState(MyProfile("@rosa:chat.example.org", "Rosa Delgado", null), safetyPhraseSet = true, version = "1.0.5", isAdmin = true),
+            NoSettingsActions,
+        ) } }
+    }
+    @Test fun invites() = shot("invites") { InvitesScreen(InvitesState(open = openInvites, loading = false), NoInvitesActions, now = NOW) }
+    @Test fun inviteMade() = shot("invite_made") {
+        InvitesScreen(InvitesState(open = openInvites, loading = false, made = invite("Pq4nV9eYt2Wd", 3)), NoInvitesActions, now = NOW)
+    }
+    @Test fun invitesLocked() = shot("invites_locked") { InvitesScreen(InvitesState(loading = false, lockedOut = true), NoInvitesActions, now = NOW) }
+    @Test fun settingsUpdate() = shot("settings_update") {
+        SettingsScreen(
+            SettingsState(MyProfile("@rosa:chat.example.org", "Rosa Delgado", null), safetyPhraseSet = true, version = "1.0.3",
+                update = UpdateCheck.Available(Update("1.0.4", "https://example.org/releases/v1.0.4", null))),
+            NoSettingsActions,
+        )
+    }
 
     @Test fun myCode() = shot("my_code") { MyCodeScreen("Rosa Delgado", null, PeerChatLink.user("@rosa-delgado-k3f9:your-network.example"), {}) }
 
@@ -98,11 +147,18 @@ class Snapshots {
         )
     }
 
+    private val servers = listOf(
+        ServerChoice("a", "riverside.example", 2, open = true),
+        ServerChoice("t", "maplegarden.example", 1, open = false),
+        ServerChoice("x", "harborclub.example", 0, open = false),
+    )
+
     @Composable
-    private fun home(tab: Tab) = HomeFrame(tab, unread = 2, onTab = {}) {
+    private fun home(tab: Tab, servers: List<ServerChoice> = emptyList()) = HomeFrame(tab, badges = mapOf(Tab.Chats to 1, Tab.Rooms to 1), onTab = {}, servers = servers) {
         when (tab) {
-            Tab.Chats -> ChatsScreen(chats, {}, {}, {}, {}, now = NOW)
-            Tab.People -> PeopleScreen(PeopleState(everyone = people, loading = false, isAdmin = true), {}, {}, {}, {}, {}, {})
+            Tab.Chats -> ChatsScreen(chats.filter { it.isDirect }, {}, {}, {}, {}, now = NOW)
+            Tab.Rooms -> ChatsScreen(chats.filterNot { it.isDirect }, {}, {}, {}, {}, now = NOW, rooms = true)
+            Tab.People -> PeopleScreen(PeopleState(everyone = people, loading = false), {}, {}, {}, {}, {})
             Tab.Settings -> SettingsScreen(
                 SettingsState(MyProfile("@rosa:chat.example.org", "Rosa Delgado", null), safetyPhraseSet = true, version = "1.0.0", serverName = "your group's network"),
                 NoSettingsActions,
@@ -210,6 +266,8 @@ class Snapshots {
             override fun changePhoto() = Unit
             override fun rename(name: String) = Unit
             override fun myCode() = Unit
+            override fun switchServer(key: String) = Unit
+            override fun addServer() = Unit
             override fun notifications(on: Boolean) = Unit
             override fun sound(on: Boolean) = Unit
             override fun safetyPhrase() = Unit
@@ -218,7 +276,25 @@ class Snapshots {
             override fun blocked() = Unit
             override fun signOut() = Unit
             override fun deleteAccount() = Unit
+            override fun checkForUpdates() = Unit
+            override fun download(update: Update) = Unit
+            override fun whatsNew(update: Update) = Unit
+            override fun invites() = Unit
         }
+
+        object NoInvitesActions : InvitesActions {
+            override fun days(days: Int) = Unit
+            override fun make() = Unit
+            override fun share(invite: Invite) = Unit
+            override fun done() = Unit
+            override fun cancel(invite: Invite) = Unit
+            override fun back() = Unit
+        }
+
+        private fun invite(code: String, days: Int) =
+            Invite(code, PeerChatLink.join("your-network.example", code), NOW + days * 24 * 60 * MIN, 1, 0)
+
+        val openInvites = listOf(invite("k3f9TQ2mXbLp", 1), invite("Hw7cR2pZq8sN", 3))
     }
 }
 

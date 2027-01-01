@@ -31,6 +31,19 @@ data class MyProfile(
     val avatarUrl: String?,
 )
 
+/** An invite (a Synapse registration token) that one new person can use to join. */
+data class Invite(
+    val code: String,
+    val link: String,
+    val expiresAt: Long?,
+    val usesAllowed: Int?,
+    val used: Int,
+) {
+    /** Still usable: not used up and not expired. */
+    fun isOpen(now: Long = System.currentTimeMillis()) =
+        (usesAllowed == null || used < usesAllowed) && (expiresAt == null || expiresAt > now)
+}
+
 data class Device(
     val id: String,
     val name: String,

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -33,9 +34,17 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import social.peerthings.chat.BuildConfig
+import social.peerthings.chat.core.update.Update
+import social.peerthings.chat.core.update.Updates
+import social.peerthings.chat.feature.settings.UpdateCheck
+import social.peerthings.chat.feature.admin.InvitesActions
+import social.peerthings.chat.feature.admin.InvitesScreen
+import social.peerthings.chat.feature.admin.InvitesState
+import social.peerthings.chat.core.model.Invite
 import social.peerthings.chat.PeerChatApp
 import social.peerthings.chat.core.auth.SafetyPhrase
 import social.peerthings.chat.core.links.PeerChatLink
+import social.peerthings.chat.core.matrix.AccountService
 import social.peerthings.chat.core.matrix.MatrixSession
 import social.peerthings.chat.core.model.ChatItem
 import social.peerthings.chat.core.model.ChatSummary
@@ -47,7 +56,6 @@ import social.peerthings.chat.feature.chat.ChatScreen
 import social.peerthings.chat.feature.chat.ChatScreenState
 import social.peerthings.chat.feature.chats.ChatsScreen
 import social.peerthings.chat.feature.onboarding.ScanScreen
-import social.peerthings.chat.feature.people.InviteScreen
 import social.peerthings.chat.feature.people.MyCodeScreen
 import social.peerthings.chat.feature.people.NewGroupScreen
 import social.peerthings.chat.feature.people.NewGroupState
@@ -64,6 +72,8 @@ import social.peerthings.chat.feature.settings.SettingsActions
 import social.peerthings.chat.feature.settings.SettingsScreen
 import social.peerthings.chat.feature.settings.SettingsState
 import social.peerthings.chat.ui.components.PeerTopBar
+import social.peerthings.chat.ui.components.ServerChoice
+import social.peerthings.chat.ui.components.ServerMenu
 
 @Composable
 fun SignedIn(app: PeerChatApp, session: MatrixSession, screen: Screen) {
@@ -83,13 +93,23 @@ fun SignedIn(app: PeerChatApp, session: MatrixSession, screen: Screen) {
             var error by remember { mutableStateOf<String?>(null) }
             ScanScreen("Scan a code", "Point the camera at someone's PeerChat code.", error, onResult = { text ->
                 when (val link = PeerChatLink.parse(text)) {
-                    is PeerChatLink.User -> if (link.userId == session.myUserId) error = "That's your own code." else nav.replace(Screen.Person(link.userId))
+                    is PeerChatLink.User -> {
+                        val server = link.userId.substringAfter(':')
+                        val other = app.accounts.accounts.value.firstOrNull { AccountService.sameServer(it.server, server) }
+                        when {
+                            link.userId == session.myUserId -> error = "That's your own code."
+                            AccountService.sameServer(server, session.serverName) -> nav.replace(Screen.Person(link.userId))
+                            // Someone on another of your servers: open that server and their card.
+                            other != null -> { switchServer(app, other.key); nav.push(Screen.Person(link.userId)) }
+                            else -> error = "That person is on $server. You need an invite to join that server first."
+                        }
+                    }
                     else -> error = "That isn't a PeerChat code."
                 }
             }, onBack = { nav.pop() })
         }
-        Screen.Invite -> InviteRoute(app, session)
         Screen.NewGroup -> NewGroupRoute(app, session)
+        Screen.Invites -> InvitesRoute(app, session)
         Screen.SafetyPhrase -> SafetyPhraseRoute(app, session)
         Screen.SafetyCard -> {
             val context = LocalContext.current
@@ -110,11 +130,18 @@ fun SignedIn(app: PeerChatApp, session: MatrixSession, screen: Screen) {
     }
 }
 
-/** The Home screen's frame: title, the three tabs, and the current tab's content. */
+/** The Home screen's frame: title, the four tabs, and the current tab's content. */
 @Composable
-fun HomeFrame(tab: Tab, unread: Int, onTab: (Tab) -> Unit, content: @Composable () -> Unit) {
+fun HomeFrame(
+    tab: Tab, badges: Map<Tab, Int>, onTab: (Tab) -> Unit,
+    /** With more than one server, the top bar gets the server switcher. */
+    servers: List<ServerChoice> = emptyList(), onSwitchServer: (String) -> Unit = {}, onAddServer: () -> Unit = {},
+    content: @Composable () -> Unit,
+) {
     Scaffold(
-        topBar = { PeerTopBar(tab.label) },
+        topBar = {
+            PeerTopBar(tab.label, actions = { if (servers.size > 1) ServerMenu(servers, onSwitchServer, onAddServer) })
+        },
         bottomBar = {
             NavigationBar {
                 Tab.entries.forEach { t ->
@@ -123,8 +150,12 @@ fun HomeFrame(tab: Tab, unread: Int, onTab: (Tab) -> Unit, content: @Composable 
                         onClick = { onTab(t) },
                         label = { Text(t.label, style = MaterialTheme.typography.labelLarge) },
                         icon = {
-                            val icon = when (t) { Tab.Chats -> Icons.AutoMirrored.Filled.Chat; Tab.People -> Icons.Filled.People; Tab.Settings -> Icons.Filled.Settings }
-                            if (t == Tab.Chats && unread > 0) BadgedBox(badge = { Badge { Text("$unread") } }) { Icon(icon, null) } else Icon(icon, null)
+                            val icon = when (t) {
+                                Tab.Chats -> Icons.AutoMirrored.Filled.Chat; Tab.Rooms -> Icons.Filled.Groups
+                                Tab.People -> Icons.Filled.People; Tab.Settings -> Icons.Filled.Settings
+                            }
+                            val unread = badges[t] ?: 0
+                            if (unread > 0) BadgedBox(badge = { Badge { Text("$unread") } }) { Icon(icon, null) } else Icon(icon, null)
                         },
                     )
                 }
@@ -133,7 +164,7 @@ fun HomeFrame(tab: Tab, unread: Int, onTab: (Tab) -> Unit, content: @Composable 
     ) { pad -> Box(Modifier.fillMaxSize().padding(pad)) { content() } }
 }
 
-// ---- Home: the three tabs ----------------------------------------------------------------------------------------
+// ---- Home: the four tabs ----------------------------------------------------------------------------------------
 
 @Composable
 private fun HomeRoute(app: PeerChatApp, session: MatrixSession) {
@@ -141,13 +172,22 @@ private fun HomeRoute(app: PeerChatApp, session: MatrixSession) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val chats by session.chats.collectAsState()
-    val unread = chats.count { it.unread > 0 || it.isInvite }
+    val (direct, groups) = chats.partition { it.isDirect }
+    val badges = mapOf(
+        Tab.Chats to direct.count { it.unread > 0 || it.isInvite },
+        Tab.Rooms to groups.count { it.unread > 0 || it.isInvite },
+    )
     var declining by remember { mutableStateOf<ChatSummary?>(null) }
+    val servers = rememberServers(app)
 
-    HomeFrame(nav.tab, unread, onTab = { nav.tab = it }) {
+    HomeFrame(
+        nav.tab, badges, onTab = { nav.tab = it },
+        servers = servers, onSwitchServer = { switchServer(app, it) }, onAddServer = { nav.push(Screen.Welcome) },
+    ) {
         when (nav.tab) {
-            Tab.Chats -> ChatsScreen(
-                chats,
+            Tab.Chats, Tab.Rooms -> ChatsScreen(
+                if (nav.tab == Tab.Rooms) groups else direct,
+                rooms = nav.tab == Tab.Rooms,
                 onOpen = { nav.push(Screen.Chat(it.roomId)) },
                 onAccept = { c ->
                     scope.launch {
@@ -182,6 +222,21 @@ private fun HomeRoute(app: PeerChatApp, session: MatrixSession) {
     }
 }
 
+/** The servers on this phone, with what's new on each, for the switcher and Settings. */
+@Composable
+private fun rememberServers(app: PeerChatApp): List<ServerChoice> {
+    val accounts by app.accounts.accounts.collectAsState()
+    val open by app.accounts.session.collectAsState()
+    val unread by app.accounts.unread.collectAsState(emptyMap())
+    return accounts.map { ServerChoice(it.key, it.server, unread[it.key] ?: 0, it.session === open) }
+}
+
+/** Opens another server's account and starts from its chats. */
+private fun switchServer(app: PeerChatApp, key: String) {
+    app.accounts.switchTo(key)
+    app.nav.reset(Screen.Home)
+}
+
 @Composable
 private fun PeopleTab(app: PeerChatApp, session: MatrixSession) {
     val nav = app.nav
@@ -189,7 +244,6 @@ private fun PeopleTab(app: PeerChatApp, session: MatrixSession) {
     LaunchedEffect(session) {
         val everyone = runCatching { session.everyone() }.getOrDefault(emptyList())
         state = state.copy(everyone = everyone, loading = false)
-        state = state.copy(isAdmin = session.isAdmin())
     }
     LaunchedEffect(state.query) {
         val q = state.query.trim()
@@ -204,7 +258,6 @@ private fun PeopleTab(app: PeerChatApp, session: MatrixSession) {
         onScan = { nav.push(Screen.ScanPerson) },
         onMyCode = { nav.push(Screen.MyCode) },
         onNewGroup = { nav.push(Screen.NewGroup) },
-        onInvite = { nav.push(Screen.Invite) },
     )
 }
 
@@ -221,14 +274,19 @@ private fun SettingsTab(app: PeerChatApp, session: MatrixSession) {
     var deleting by remember { mutableStateOf(false) }
     var deleteBusy by remember { mutableStateOf(false) }
     var deleteError by remember { mutableStateOf<String?>(null) }
+    var update by remember { mutableStateOf<UpdateCheck>(UpdateCheck.Idle) }
+    var isAdmin by remember { mutableStateOf(false) }
+    val servers = rememberServers(app)
     LaunchedEffect(session) { phraseSet = runCatching { session.safetyPhraseIsSet() }.getOrDefault(false) }
+    // Checked each time Settings opens, so making someone admin (or not) in the panel shows up straight away.
+    LaunchedEffect(session) { isAdmin = session.isAdmin() }
 
     fun act(block: suspend () -> Unit) = scope.launch {
         runCatching { block() }.onFailure { e -> Toast.makeText(context, friendly(e), Toast.LENGTH_LONG).show() }
     }
 
     SettingsScreen(
-        SettingsState(profile, notifications, sound, phraseSet, BuildConfig.VERSION_NAME, session.serverName),
+        SettingsState(profile, notifications, sound, phraseSet, BuildConfig.VERSION_NAME, session.serverName, update, isAdmin, servers),
         object : SettingsActions {
             override fun changePhoto() = picker.pick(512) { jpeg -> act { session.setAvatar(jpeg.bytes) } }
             override fun rename(name: String) { if (name.isNotBlank()) act { session.setDisplayName(name) } }
@@ -241,6 +299,18 @@ private fun SettingsTab(app: PeerChatApp, session: MatrixSession) {
             override fun blocked() = nav.push(Screen.Blocked)
             override fun signOut() { act { session.signOut() } }
             override fun deleteAccount() { deleteError = null; deleting = true }
+            override fun checkForUpdates() {
+                update = UpdateCheck.Checking
+                scope.launch {
+                    update = runCatching { Updates.check(BuildConfig.VERSION_NAME) }
+                        .fold({ it?.let(UpdateCheck::Available) ?: UpdateCheck.UpToDate }, { UpdateCheck.Failed })
+                }
+            }
+            override fun download(update: Update) = openInBrowser(context, update.apkUrl ?: update.pageUrl)
+            override fun whatsNew(update: Update) = openInBrowser(context, update.pageUrl)
+            override fun invites() = nav.push(Screen.Invites)
+            override fun switchServer(key: String) = switchServer(app, key)
+            override fun addServer() = nav.push(Screen.Welcome)
         },
     )
     if (deleting) {
@@ -395,24 +465,50 @@ private fun PersonRoute(app: PeerChatApp, session: MatrixSession, userId: String
 }
 
 @Composable
-private fun InviteRoute(app: PeerChatApp, session: MatrixSession) {
+private fun InvitesRoute(app: PeerChatApp, session: MatrixSession) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var link by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    InviteScreen(
-        link, busy, error,
-        onCreate = {
-            busy = true; error = null
+    var state by remember { mutableStateOf(InvitesState()) }
+    // Invites made on this phone, to notice the server panel removing them (it does while sign-up is locked).
+    val mine = remember { mutableSetOf<String>() }
+    suspend fun refresh() {
+        val all = runCatching { session.invites() }.getOrNull() ?: return
+        // A used or expired invite stays in the list; one that's gone entirely was deleted on the server.
+        val gone = mine.filter { code -> all.none { it.code == code } }
+        mine -= gone.toSet()
+        state = state.copy(
+            open = all.filter { it.isOpen() }, loading = false,
+            lockedOut = state.lockedOut || gone.isNotEmpty(),
+            made = state.made?.takeIf { m -> m.code !in gone },
+        )
+    }
+    LaunchedEffect(Unit) {
+        while (true) { refresh(); delay(10_000) }
+    }
+    InvitesScreen(state, object : InvitesActions {
+        override fun days(days: Int) { state = state.copy(days = days) }
+        override fun make() {
+            state = state.copy(busy = true, error = null, lockedOut = false)
             scope.launch {
-                runCatching { session.createInvite(7) }.onSuccess { link = it }.onFailure { e -> error = friendly(e) }
-                busy = false
+                runCatching { session.createInvite(state.days) }
+                    .onSuccess { inv -> mine += inv.code; state = state.copy(made = inv, busy = false); refresh() }
+                    .onFailure { e -> state = state.copy(busy = false, error = friendly(e)) }
             }
-        },
-        onShare = { Sharing.text(context, "You're invited to PeerChat. Install the app, then open this link:\n$it", "Send the invite") },
-        onBack = { app.nav.pop() },
-    )
+        }
+        override fun share(invite: Invite) =
+            Sharing.text(context, "You're invited to PeerChat. Install the app, then open this link:\n${invite.link}", "Send the invite")
+        override fun done() { state = state.copy(made = null) }
+        override fun cancel(invite: Invite) {
+            scope.launch {
+                mine -= invite.code
+                runCatching { session.cancelInvite(invite.code) }
+                    .onFailure { e -> Toast.makeText(context, friendly(e), Toast.LENGTH_LONG).show() }
+                if (state.made?.code == invite.code) state = state.copy(made = null)
+                refresh()
+            }
+        }
+        override fun back() { app.nav.pop() }
+    })
 }
 
 @Composable
@@ -503,4 +599,10 @@ private fun VerifyRoute(app: PeerChatApp, session: MatrixSession, userId: String
         },
         onDone = { close() },
     )
+}
+
+/** Opens a web address in the phone's browser. */
+private fun openInBrowser(context: android.content.Context, url: String) {
+    runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+        .onFailure { Toast.makeText(context, "No browser found to open $url", Toast.LENGTH_LONG).show() }
 }

@@ -27,19 +27,23 @@ class PeerChatApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Before anything touches the network: the SDK's HTTPS checks need the Android Context.
+        runCatching { org.matrix.rustsdk.Android.init(this) }
+            .onFailure { android.util.Log.e("PeerChat", "Couldn't give the Matrix SDK the Android context; connections will fail", it) }
         social.peerthings.chat.ui.Files.clearOpened(this)
         accounts = AccountService(this, SessionStore(SecureStore(this)))
         prefs = Prefs(this)
         notifier = Notifier(this, prefs)
         notifier.onRing = { nav.ringing.value = it }
-        // Start syncing whenever an account is open; stop notifications when it's closed.
+        notifier.isOpen = { it === accounts.session.value }
+        notifier.serverOf = { s -> if (accounts.accounts.value.size > 1) s.serverName else null }
+        // The open account ended and another took its place: start again from its chats.
+        accounts.onSwitched = { scope.launch { nav.reset(social.peerthings.chat.ui.Screen.Home) } }
+        // Every account on the phone syncs, so messages and calls come in from all servers.
         scope.launch {
-            accounts.session.collect { s ->
-                if (s == null) notifier.stop()
-                else {
-                    runCatching { s.start() }
-                    notifier.watch(scope, s)
-                }
+            accounts.accounts.collect { list ->
+                list.forEach { a -> runCatching { a.session.start() } }   // does nothing if it's already running
+                notifier.watch(scope, list.map { it.session })
             }
         }
     }

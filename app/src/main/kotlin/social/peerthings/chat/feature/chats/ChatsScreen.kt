@@ -41,11 +41,17 @@ fun ChatsScreen(
     onDecline: (ChatSummary) -> Unit,
     onFindPeople: () -> Unit,
     now: Long = System.currentTimeMillis(),
+    /** This list is the Rooms tab (group chats), not the Chats tab (one-to-one chats). */
+    rooms: Boolean = false,
 ) {
     if (chats.isEmpty()) {
         Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically)) {
-            Text("No chats yet", style = MaterialTheme.typography.headlineMedium)
-            Text("Find someone in People and tap Message to start a chat.", style = MaterialTheme.typography.bodyLarge)
+            Text(if (rooms) "No rooms yet" else "No chats yet", style = MaterialTheme.typography.headlineMedium)
+            Text(
+                if (rooms) "A room is a chat with a group of people. Go to People and tap New group to make one."
+                else "Find someone in People and tap Message to start a chat.",
+                style = MaterialTheme.typography.bodyLarge,
+            )
             Button(onFindPeople, Modifier.heightIn(min = 56.dp)) { Text("Go to People", style = MaterialTheme.typography.labelLarge) }
         }
         return

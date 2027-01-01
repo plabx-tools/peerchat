@@ -68,8 +68,14 @@ class RustChatTimeline(private val room: Room, private val myUserId: String) : C
         scope.launch {
             // Ask the server for the room's real state, then follow changes (someone turning encryption on).
             runCatching { _encryption.value = encryptionOf(room.latestEncryptionState()) }
+            runCatching { room.roomInfo() }.getOrNull()?.let { info -> RustMatrixSession.nameOf(info)?.let { _name.value = it } }
+            // Follow changes: someone turning encryption on, or the room's name changing (a person renaming themselves
+            // changes the name of a chat that has no name of its own).
             infoHandle = room.subscribeToRoomInfoUpdates(object : RoomInfoListener {
-                override fun call(roomInfo: RoomInfo) { _encryption.value = encryptionOf(roomInfo.encryptionState) }
+                override fun call(roomInfo: RoomInfo) {
+                    _encryption.value = encryptionOf(roomInfo.encryptionState)
+                    RustMatrixSession.nameOf(roomInfo)?.let { _name.value = it }
+                }
             })
             // People whose security key changed: shown as a warning in the chat until you accept or re-verify.
             identityHandle = runCatching {
@@ -88,6 +94,8 @@ class RustChatTimeline(private val room: Room, private val myUserId: String) : C
                 }
             })
             runCatching { t.paginateBackwards(40u) }
+            // Load everyone's current name and photo, so messages show the names people use now, not old ones.
+            runCatching { t.fetchMembers() }
         }
     }
 
@@ -181,7 +189,7 @@ class RustChatTimeline(private val room: Room, private val myUserId: String) : C
     }
 
     private suspend fun memberName(userId: String): String =
-        runCatching { room.memberDisplayName(userId) }.getOrNull()?.takeIf { it.isNotBlank() } ?: RustMatrixSession.localName(userId)
+        RustMatrixSession.nameFor(runCatching { room.memberDisplayName(userId) }.getOrNull(), userId)
 
     /** Called after you accept someone's new key, so the warning goes away straight away. */
     override fun dismissIdentityWarning(userId: String) { _identityWarnings.value = _identityWarnings.value.filterNot { it.userId == userId } }
@@ -223,7 +231,7 @@ private fun encryptionOf(state: EncryptionState?): Encryption = when (state) {
 internal object Mapping {
 
     fun name(profile: ProfileDetails, userId: String): String =
-        (profile as? ProfileDetails.Ready)?.displayName?.takeIf { it.isNotBlank() } ?: RustMatrixSession.localName(userId)
+        RustMatrixSession.nameFor((profile as? ProfileDetails.Ready)?.displayName, userId)
 
     fun message(key: String, e: EventTimelineItem, content: MsgLikeContent, me: String): ChatItem.Message {
         val sender = name(e.senderProfile, e.sender)
@@ -297,7 +305,7 @@ internal object Mapping {
     }
 
     fun membership(c: TimelineItemContent.RoomMembership): String? {
-        val who = c.userDisplayName?.takeIf { it.isNotBlank() } ?: RustMatrixSession.localName(c.userId)
+        val who = RustMatrixSession.nameFor(c.userDisplayName, c.userId)
         return when (c.change?.name) {
             "JOINED", "INVITATION_ACCEPTED" -> "$who joined"
             "LEFT" -> "$who left"

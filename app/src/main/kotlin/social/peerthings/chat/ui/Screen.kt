@@ -18,8 +18,9 @@ sealed interface Screen {
     data class Person(val userId: String) : Screen
     data object MyCode : Screen
     data object ScanPerson : Screen
-    data object Invite : Screen
     data object NewGroup : Screen
+    /** Admins only. */
+    data object Invites : Screen
     data object SafetyPhrase : Screen
     data object SafetyCard : Screen
     data object Devices : Screen
@@ -30,4 +31,5 @@ sealed interface Screen {
     data class Verify(val userId: String, val name: String) : Screen
 }
 
-enum class Tab(val label: String) { Chats("Chats"), People("People"), Settings("Settings") }
+/** Chats holds one-to-one chats, Rooms holds group chats. */
+enum class Tab(val label: String) { Chats("Chats"), Rooms("Rooms"), People("People"), Settings("Settings") }

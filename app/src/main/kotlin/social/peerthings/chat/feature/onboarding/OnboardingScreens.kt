@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -18,10 +19,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -46,20 +49,23 @@ import social.peerthings.chat.ui.components.QuietButton
 import social.peerthings.chat.ui.components.SimpleScreen
 
 @Composable
-fun WelcomeScreen(onHaveInvite: () -> Unit, onHaveCard: () -> Unit) {
+fun WelcomeScreen(onHaveInvite: () -> Unit, onHaveCard: () -> Unit, onBack: (() -> Unit)? = null) {
+    val adding = onBack != null
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(28.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
+            if (onBack != null) IconButton(onBack, Modifier.offset(x = (-12).dp)) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
             Spacer(Modifier.weight(1f))
             Box(
                 Modifier.size(96.dp).clip(RoundedCornerShape(28.dp)).background(MaterialTheme.colorScheme.primary),
                 contentAlignment = Alignment.Center,
             ) { Text("PC", style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.onPrimary) }
-            Text("Welcome to PeerChat", style = MaterialTheme.typography.headlineLarge)
+            Text(if (adding) "Add a server" else "Welcome to PeerChat", style = MaterialTheme.typography.headlineLarge)
             Text(
-                "Private chat for your group. Messages are end-to-end encrypted, and nobody needs your phone number.",
+                if (adding) "Join another group's server with its invite, or sign in with your safety card from that server. You stay signed in to the servers you're on now."
+                else "Private chat for your group. Messages are end-to-end encrypted, and nobody needs your phone number.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -77,12 +83,39 @@ fun WelcomeScreen(onHaveInvite: () -> Unit, onHaveCard: () -> Unit) {
     }
 }
 
+/**
+ * A QR scanner. With [pasteLabel], it also offers to paste the link as text instead (e.g. an invite link sent in a
+ * message); pasted text goes to [onResult] just like a scanned code.
+ */
 @Composable
-fun ScanScreen(title: String, hint: String, error: String?, onResult: (String) -> Unit, onBack: () -> Unit) {
-    SimpleScreen(title, onBack) {
-        Text(hint, style = MaterialTheme.typography.bodyLarge)
-        QrScanner(onResult)
-        ErrorText(error)
+fun ScanScreen(
+    title: String, hint: String, error: String?, onResult: (String) -> Unit, onBack: () -> Unit,
+    pasteLabel: String? = null, pasteFieldLabel: String = "Link", startPasting: Boolean = false, pasteTitle: String = title,
+) {
+    var pasting by rememberSaveable { mutableStateOf(startPasting) }
+    var link by rememberSaveable { mutableStateOf("") }
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    SimpleScreen(if (pasting) pasteTitle else title, onBack) {
+        if (!pasting) {
+            Text(hint, style = MaterialTheme.typography.bodyLarge)
+            QrScanner(onResult)
+            ErrorText(error)
+            if (pasteLabel != null) BigButton(pasteLabel, { pasting = true }, outlined = true)
+        } else {
+            Text("Paste the link you were sent. It starts with peerchat://", style = MaterialTheme.typography.bodyLarge)
+            OutlinedTextField(
+                value = link,
+                onValueChange = { link = it },
+                label = { Text(pasteFieldLabel) },
+                textStyle = MaterialTheme.typography.bodyLarge,
+                minLines = 2,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            BigButton("Paste from clipboard", { clipboard.getText()?.text?.trim()?.let { link = it } }, outlined = true)
+            ErrorText(error)
+            BigButton("Use this link", { onResult(link.trim()) }, enabled = link.isNotBlank())
+            BigButton("Scan a code instead", { pasting = false }, outlined = true)
+        }
     }
 }
 

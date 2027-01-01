@@ -21,11 +21,9 @@ import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GroupAdd
-import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -50,7 +48,6 @@ data class PeopleState(
     val query: String = "",
     val results: List<Person> = emptyList(),
     val loading: Boolean = true,
-    val isAdmin: Boolean = false,
 )
 
 @Composable
@@ -61,7 +58,6 @@ fun PeopleScreen(
     onScan: () -> Unit,
     onMyCode: () -> Unit,
     onNewGroup: () -> Unit,
-    onInvite: () -> Unit,
 ) {
     val searching = state.query.isNotBlank()
     val shown = if (searching) {
@@ -85,16 +81,6 @@ fun PeopleScreen(
                 ActionTile("Scan a code", Icons.Filled.QrCodeScanner, onScan, Modifier.weight(1f))
                 ActionTile("My code", Icons.Filled.QrCode2, onMyCode, Modifier.weight(1f))
                 ActionTile("New group", Icons.Filled.GroupAdd, onNewGroup, Modifier.weight(1f))
-            }
-        }
-        if (!searching && state.isAdmin) item {
-            Row(
-                Modifier.fillMaxWidth().clickable(onClick = onInvite).padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Filled.PersonAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(16.dp))
-                Text("Invite someone", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
             }
         }
         item {
@@ -183,25 +169,6 @@ fun MyCodeScreen(name: String, avatarUrl: String?, link: String, onBack: () -> U
                 "The code is just your PeerChat address, so the app knows who to start a chat with. It doesn't contain your password or messages, and it only works for people on your group's network.",
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        }
-    }
-}
-
-@Composable
-fun InviteScreen(link: String?, busy: Boolean, error: String?, onCreate: () -> Unit, onShare: (String) -> Unit, onBack: () -> Unit) {
-    SimpleScreen("Invite someone", onBack) {
-        if (link == null) {
-            Text(
-                "An invite lets one new person join this server. It works once and expires after 7 days.",
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            ErrorText(error)
-            BigButton("Make an invite", onCreate, icon = Icons.Filled.PersonAdd, busy = busy)
-        } else {
-            Text("Ask them to install PeerChat, tap “I have an invite”, and scan this code.", style = MaterialTheme.typography.bodyLarge)
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { QrCode(link) }
-            BigButton("Send the invite as a link", { onShare(link) }, icon = Icons.Filled.Share, outlined = true)
-            BigButton("Make another invite", onCreate, busy = busy, outlined = true)
         }
     }
 }

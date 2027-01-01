@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,6 +70,8 @@ fun friendly(e: Throwable): String {
     return when {
         "M_FORBIDDEN" in m || "Invalid username or password" in m -> "That didn't work. Check the words and try again."
         "UnknownHost" in m || "Unable to resolve" in m || "timeout" in m.lowercase() || "connect" in m.lowercase() -> "Can't reach the server. Check your internet connection."
+        "simplified_msc3575" in m -> "This server doesn't support PeerChat's fast sync (it needs a recent Synapse). Tell whoever runs it."
+        "rustls" in m || "certificate" in m.lowercase() || "tls" in m.lowercase() -> "Couldn't make a secure connection to the server. Check the date and time on your phone, then try again."
         m.isNotBlank() && m.length < 160 -> m
         else -> "Something went wrong. Please try again."
     }
@@ -115,6 +118,16 @@ fun PeerChatRoot(app: PeerChatApp) {
         if (granted[Manifest.permission.RECORD_AUDIO] == true) nav.push(call.copy(video = call.video && granted[Manifest.permission.CAMERA] == true))
         else Toast.makeText(context, "PeerChat needs the microphone for calls. You can allow it in Android Settings.", Toast.LENGTH_LONG).show()
     }
+    // Opens the account that has this chat, if it isn't open already. Never during a call: that would end it.
+    fun openAccountFor(roomId: String): Boolean {
+        val a = app.accounts.accountFor(roomId) ?: return app.accounts.session.value != null
+        if (a.session !== app.accounts.session.value) {
+            if (nav.stack.any { it is Screen.Call }) return false
+            app.accounts.switchTo(a.key)
+            nav.reset(Screen.Home)
+        }
+        return true
+    }
     val callStarter = remember {
         CallStarter { roomId, video, join ->
             if (nav.stack.any { it is Screen.Call }) return@CallStarter
@@ -127,7 +140,7 @@ fun PeerChatRoot(app: PeerChatApp) {
         nav.answer.collect { a ->
             a ?: return@collect
             nav.answer.value = null
-            if (app.accounts.session.value != null) callStarter.start(a.first, a.second, true)
+            if (openAccountFor(a.first)) callStarter.start(a.first, a.second, true)
         }
     }
 
@@ -153,11 +166,21 @@ fun PeerChatRoot(app: PeerChatApp) {
             if (nav.stack.any { it is Screen.Call }) return@collect
             val signedIn = app.accounts.session.value != null
             when (link) {
-                is PeerChatLink.Join ->
-                    if (signedIn) Toast.makeText(context, "You're already signed in. Invites are for new people.", Toast.LENGTH_LONG).show()
-                    else { nav.reset(Screen.Welcome); nav.push(Screen.Join(link)) }
-                is PeerChatLink.User -> if (signedIn) nav.push(Screen.Person(link.userId))
-                is PeerChatLink.Card -> if (!signedIn) { nav.reset(Screen.Welcome); nav.push(Screen.Restore(link)) }
+                // Signed in already: an invite or a safety card adds another server (the Join screen says if it's
+                // one this phone is already on).
+                is PeerChatLink.Join -> if (signedIn) nav.push(Screen.Join(link)) else { nav.reset(Screen.Welcome); nav.push(Screen.Join(link)) }
+                is PeerChatLink.User -> if (signedIn) {
+                    val server = link.userId.substringAfter(':')
+                    val a = app.accounts.accounts.value.firstOrNull { social.peerthings.chat.core.matrix.AccountService.sameServer(it.server, server) }
+                    when {
+                        a == null -> Toast.makeText(context, "That person is on $server. You need an invite to join it.", Toast.LENGTH_LONG).show()
+                        else -> {
+                            if (a.session !== app.accounts.session.value) { app.accounts.switchTo(a.key); nav.reset(Screen.Home) }
+                            nav.push(Screen.Person(link.userId))
+                        }
+                    }
+                }
+                is PeerChatLink.Card -> if (signedIn) nav.push(Screen.Restore(link)) else { nav.reset(Screen.Welcome); nav.push(Screen.Restore(link)) }
             }
         }
     }
@@ -167,7 +190,7 @@ fun PeerChatRoot(app: PeerChatApp) {
             room ?: return@collect
             nav.openRoom.value = null
             // During a call the call screen stays on top: leaving it would end the call.
-            if (app.accounts.session.value != null && nav.stack.none { it is Screen.Call }) { nav.reset(Screen.Home); nav.push(Screen.Chat(room)) }
+            if (nav.stack.none { it is Screen.Call } && openAccountFor(room)) { nav.reset(Screen.Home); nav.push(Screen.Chat(room)) }
         }
     }
 
@@ -183,7 +206,8 @@ fun PeerChatRoot(app: PeerChatApp) {
             when {
                 !ready || top == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 isSignedInScreen(top) && s != null -> {
-                    SignedIn(app, s, top)
+                    // Each account gets fresh screen state.
+                    key(s) { SignedIn(app, s, top) }
                     // Someone asked to verify with you: offer to open the verification screen.
                     val verify by s.verification.collectAsStateWithLifecycle()
                     val incoming = verify as? social.peerthings.chat.core.model.VerifyStep.Incoming
@@ -197,14 +221,16 @@ fun PeerChatRoot(app: PeerChatApp) {
                     val ringing by nav.ringing.collectAsStateWithLifecycle()
                     val room = ringing
                     if (room != null && top !is Screen.Call) {
-                        val chats by s.chats.collectAsStateWithLifecycle()
+                        // The call may be on another of this phone's servers.
+                        val caller = app.accounts.accountFor(room)?.session ?: s
+                        val chats by caller.chats.collectAsStateWithLifecycle()
                         val chat = chats.firstOrNull { it.roomId == room }
                         social.peerthings.chat.feature.call.IncomingCallScreen(
                             chat?.name ?: "Someone", chat?.avatarUrl,
                             onAnswer = { video ->
                                 social.peerthings.chat.core.call.Calls.cancelIncoming(context)
                                 nav.ringing.value = null
-                                callStarter.start(room, video, true)
+                                if (openAccountFor(room)) callStarter.start(room, video, true)
                             },
                             onDecline = { social.peerthings.chat.core.call.Calls.cancelIncoming(context); nav.ringing.value = null },
                         )
@@ -228,16 +254,20 @@ private fun SignedOut(app: PeerChatApp, screen: Screen) {
     val scope = rememberCoroutineScope()
     val picker = LocalPhotoPicker.current
     when (screen) {
-        Screen.Welcome -> WelcomeScreen(onHaveInvite = { nav.push(Screen.ScanInvite) }, onHaveCard = { nav.push(Screen.Restore(null)) })
+        Screen.Welcome -> WelcomeScreen(
+            onHaveInvite = { nav.push(Screen.ScanInvite) }, onHaveCard = { nav.push(Screen.Restore(null)) },
+            // Signed in already: this is "Add a server", and Back returns to the open account.
+            onBack = if (app.accounts.session.value != null) ({ nav.pop() }) else null,
+        )
 
         Screen.ScanInvite -> {
             var error by remember { mutableStateOf<String?>(null) }
             ScanScreen("Scan your invite", "Point the camera at the invite QR code you were sent.", error, onResult = { text ->
                 when (val link = PeerChatLink.parse(text)) {
                     is PeerChatLink.Join -> nav.replace(Screen.Join(link))
-                    else -> error = "That isn't a PeerChat invite."
+                    else -> error = "That isn't a PeerChat invite. Invite links start with peerchat://join"
                 }
-            }, onBack = { nav.pop() })
+            }, onBack = { nav.pop() }, pasteLabel = "Paste an invite link instead", pasteFieldLabel = "Invite link", pasteTitle = "Paste your invite")
         }
 
         is Screen.Join -> {

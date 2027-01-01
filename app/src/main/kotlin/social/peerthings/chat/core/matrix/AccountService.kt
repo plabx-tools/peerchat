@@ -1,8 +1,14 @@
 package social.peerthings.chat.core.matrix
 
 import android.content.Context
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientBuilder
 import uniffi.matrix_sdk_crypto.CollectStrategy
@@ -25,21 +31,66 @@ import social.peerthings.chat.core.links.PeerChatLink
 import java.io.File
 import java.util.UUID
 
-/** Signing up with an invite, signing in with the safety card, and reopening the account when the app starts. */
+/** One signed-in account. [key] is its data folder, which never changes. */
+class Account(val key: String, val session: MatrixSession) {
+    val server: String get() = session.serverName
+}
+
+/**
+ * The accounts on this phone, one for each Matrix server. All of them stay signed in and keep syncing, so messages
+ * and calls come in from every server; the screens show the open one, [session].
+ * Signing up with an invite or signing in with a safety card adds an account and opens it.
+ */
 class AccountService(private val context: Context, private val store: SessionStore) {
 
+    private val _accounts = MutableStateFlow<List<Account>>(emptyList())
+    val accounts: StateFlow<List<Account>> = _accounts
+
     private val _session = MutableStateFlow<MatrixSession?>(null)
+    /** The open account, or null when there are none. */
     val session: StateFlow<MatrixSession?> = _session
+
+    /** Called when the open account ended (signed out or deleted) and another one was opened in its place. */
+    var onSwitched: () -> Unit = {}
 
     init {
         initOnce()
     }
 
-    /** Reopens the stored account, if there is one. Works offline: the SDK keeps everything in its local database. */
+    /** Chats with something new (unread or an invite), for each account key. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val unread: Flow<Map<String, Int>> = accounts.flatMapLatest { list ->
+        if (list.isEmpty()) flowOf(emptyMap())
+        else combine(list.map { a -> a.session.chats.map { chats -> a.key to chats.count { it.unread > 0 || it.isInvite } } }) { it.toMap() }
+    }
+
+    /** Opens another account. The caller resets the screens. */
+    fun switchTo(key: String) {
+        val a = _accounts.value.firstOrNull { it.key == key } ?: return
+        store.current = a.key
+        _session.value = a.session
+    }
+
+    fun keyOf(session: MatrixSession): String? = _accounts.value.firstOrNull { it.session === session }?.key
+
+    /** The account that has this chat (notifications only carry the room). */
+    fun accountFor(roomId: String): Account? =
+        _accounts.value.firstOrNull { a -> a.session.chats.value.any { it.roomId == roomId } }
+
+    /** Reopens the stored accounts. Works offline: the SDK keeps everything in its local database. */
     suspend fun restore(): MatrixSession? {
         _session.value?.let { return it }
-        val stored = store.load() ?: return null
-        return runCatching {
+        if (_accounts.value.isEmpty()) {
+            for (stored in store.loadAll()) reopen(stored)?.let { add(it) }
+        }
+        val list = _accounts.value
+        val open = list.firstOrNull { it.key == store.current } ?: list.firstOrNull() ?: return null
+        switchTo(open.key)
+        return open.session
+    }
+
+    private suspend fun reopen(stored: StoredSession): Account? =
+        runCatching {
             val client = buildClient(stored.homeserverUrl, stored.folder, stored.databaseKey, isUrl = true, sliding = stored.slidingSync)
             client.restoreSession(
                 Session(
@@ -52,8 +103,25 @@ class AccountService(private val context: Context, private val store: SessionSto
                     slidingSyncVersion = SlidingSyncVersion.valueOf(stored.slidingSync),
                 )
             )
-            open(client, stored)
-        }.getOrNull()
+            Account(stored.folder, open(client, stored))
+        }.onFailure { android.util.Log.w("PeerChat", "Couldn't reopen an account", it) }.getOrNull()
+
+    private fun add(a: Account) { _accounts.value = _accounts.value.filter { it.key != a.key } + a }
+
+    /** Adds a new account and opens it. */
+    private fun added(client: Client, stored: StoredSession): MatrixSession {
+        store.save(stored)
+        val session = open(client, stored)
+        add(Account(stored.folder, session))
+        switchTo(stored.folder)
+        return session
+    }
+
+    /** Refuses a second account on a server this phone already has one on. */
+    private fun checkNew(server: String) {
+        _accounts.value.firstOrNull { sameServer(it.server, server) }?.let {
+            error("You're already on ${it.server}. Switch to it from the server menu at the top of PeerChat.")
+        }
     }
 
     fun serverFor(invite: PeerChatLink.Join): String =
@@ -61,11 +129,13 @@ class AccountService(private val context: Context, private val store: SessionSto
 
     /** Checks the invite before asking for a name, so an expired invite is caught straight away. */
     suspend fun checkInvite(invite: PeerChatLink.Join): Boolean {
+        checkNew(serverFor(invite))
         val client = ClientBuilder().inMemoryStore().serverNameOrHomeserverUrl(serverFor(invite)).build()
         return client.use { Registration(it.homeserver()).inviteIsValid(invite.code) }
     }
 
     suspend fun signUp(invite: PeerChatLink.Join, displayName: String, avatarJpeg: ByteArray?): MatrixSession {
+        checkNew(serverFor(invite))
         val folder = UUID.randomUUID().toString()
         val dbKey = Usernames.randomPassword()
         val password = Usernames.randomPassword()
@@ -89,8 +159,7 @@ class AccountService(private val context: Context, private val store: SessionSto
             refreshToken = account.refreshToken, homeserverUrl = homeserver, slidingSync = sliding.name,
             password = password, databaseKey = dbKey, folder = folder,
         )
-        store.save(stored)
-        val session = open(client, stored)
+        val session = added(client, stored)
         // Create this account's signing keys now, so its first phone is signed from the start.
         runCatching { session.ensureIdentity() }
         runCatching { session.setDisplayName(displayName) }
@@ -100,6 +169,7 @@ class AccountService(private val context: Context, private val store: SessionSto
 
     /** A new phone without the old one: the safety card says who you are, the safety phrase proves it. */
     suspend fun signInWithCard(card: PeerChatLink.Card, phrase: String): MatrixSession {
+        checkNew(card.userId.substringAfter(':'))
         val folder = UUID.randomUUID().toString()
         val dbKey = Usernames.randomPassword()
         val password = SafetyPhrase.loginPassword(phrase, card.userId)
@@ -113,11 +183,10 @@ class AccountService(private val context: Context, private val store: SessionSto
             homeserverUrl = s.homeserverUrl, slidingSync = s.slidingSyncVersion.name,
             password = password, databaseKey = dbKey, folder = folder,
         )
-        store.save(stored)
-        return open(client, stored)
+        return added(client, stored)
     }
 
-    private fun open(client: Client, stored: StoredSession): MatrixSession {
+    private fun open(client: Client, stored: StoredSession): RustMatrixSession {
         var current = stored
         val session = RustMatrixSession(client, object : RustMatrixSession.Callbacks {
             override fun passwordChanged(newPassword: String) {
@@ -126,13 +195,17 @@ class AccountService(private val context: Context, private val store: SessionSto
             }
             override fun currentPassword(): String = current.password
             override fun ended() {
-                store.clear()
+                store.remove(current.folder)
                 File(context.filesDir, "accounts/${current.folder}").deleteRecursively()
                 File(context.cacheDir, "accounts/${current.folder}").deleteRecursively()
-                _session.value = null
+                val wasOpen = _session.value != null && keyOf(_session.value!!) == current.folder
+                _accounts.value = _accounts.value.filter { it.key != current.folder }
+                if (wasOpen) {
+                    val next = _accounts.value.firstOrNull()
+                    if (next == null) _session.value = null else { switchTo(next.key); onSwitched() }
+                }
             }
         })
-        _session.value = session
         return session
     }
 
@@ -151,7 +224,10 @@ class AccountService(private val context: Context, private val store: SessionSto
         val syncBuilder = when (sliding) {
             SlidingSyncVersion.STABLE.name -> SlidingSyncVersionBuilder.STABLE
             SlidingSyncVersion.UNSTABLE.name -> SlidingSyncVersionBuilder.UNSTABLE
-            else -> SlidingSyncVersionBuilder.DISCOVER_STABLE
+            // New accounts: accept the server's sliding sync under either name it may advertise
+            // (org.matrix.simplified_msc3575 or …simplified_msc3575.stable). DISCOVER_STABLE refused Synapse 1.167,
+            // which lists only the first.
+            else -> SlidingSyncVersionBuilder.DISCOVER
         }
         var builder = ClientBuilder()
             .sqliteStore(SqliteStoreBuilder(data.absolutePath, cache.absolutePath).passphrase(dbKey))
@@ -167,10 +243,16 @@ class AccountService(private val context: Context, private val store: SessionSto
         return builder.build()
     }
 
-    private companion object {
-        @Volatile var initialised = false
+    companion object {
+        /** "alpha.boxi.io", "https://alpha.boxi.io/" and "ALPHA.boxi.io:443" are the same server. */
+        fun sameServer(a: String, b: String): Boolean = hostOf(a) == hostOf(b)
 
-        fun initOnce() {
+        private fun hostOf(s: String): String =
+            s.trim().lowercase().substringAfter("://").substringBefore('/').removeSuffix(":443")
+
+        @Volatile private var initialised = false
+
+        private fun initOnce() {
             if (initialised) return
             synchronized(this) {
                 if (initialised) return

@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.StateFlow
 import social.peerthings.chat.core.model.ChatItem
 import social.peerthings.chat.core.model.ChatSummary
 import social.peerthings.chat.core.model.Device
+import social.peerthings.chat.core.model.Invite
 import social.peerthings.chat.core.model.Encryption
 import social.peerthings.chat.core.model.IdentityWarning
 import social.peerthings.chat.core.model.VerifyStep
@@ -74,10 +75,14 @@ interface MatrixSession {
     suspend fun cancelVerification()
     fun clearVerification()
 
-    // Admin
+    // Admin (server admins only; set in matrix-panel's Users page)
+    /** True when this account is a server admin and the server lets the app manage invites. */
     suspend fun isAdmin(): Boolean
-    /** Creates a single-use invite valid for [days] days and returns the peerchat://join link. */
-    suspend fun createInvite(days: Int = 7): String
+    /** Every invite on the server, used and expired ones too (filter with [Invite.isOpen]). */
+    suspend fun invites(): List<Invite>
+    /** Makes a single-use invite that expires after [days] days. */
+    suspend fun createInvite(days: Int): Invite
+    suspend fun cancelInvite(code: String)
 
     // Privacy & security
     suspend fun devices(): List<Device>

@@ -48,7 +48,10 @@ import org.matrix.rustcomponents.sdk.MediaSource
 import org.matrix.rustcomponents.sdk.Membership
 import org.matrix.rustcomponents.sdk.MembershipState
 import org.matrix.rustcomponents.sdk.RecoveryState
+import kotlinx.serialization.json.JsonObject
+import social.peerthings.chat.core.model.Invite
 import org.matrix.rustcomponents.sdk.Room
+import org.matrix.rustcomponents.sdk.RoomInfo
 import org.matrix.rustcomponents.sdk.RoomListEntriesDynamicFilterKind
 import org.matrix.rustcomponents.sdk.RoomListEntriesListener
 import org.matrix.rustcomponents.sdk.RoomListEntriesUpdate
@@ -159,9 +162,8 @@ class RustMatrixSession(
     private suspend fun rebuildChats() {
         val snapshot = synchronized(rooms) { rooms.toList() }
         val summaries = snapshot.mapNotNull { room -> runCatching { summary(room) }.getOrNull() }
-        // Invites first, then the SDK's own order (most recent activity first). The Everyone room isn't a chat.
-        _chats.value = summaries.filterNot { it.name == EVERYONE_NAME && !it.isDirect && !it.isInvite }
-            .sortedWith(compareByDescending<ChatSummary> { it.isInvite })
+        // Invites first, then the SDK's own order (most recent activity first).
+        _chats.value = summaries.sortedWith(compareByDescending<ChatSummary> { it.isInvite })
     }
 
     private suspend fun summary(room: Room): ChatSummary {
@@ -180,15 +182,15 @@ class RustMatrixSession(
         val hero = info.heroes.firstOrNull()
         return ChatSummary(
             roomId = info.id,
-            name = info.displayName ?: room.displayName() ?: "Chat",
+            name = nameOf(info) ?: room.displayName() ?: "Chat",
             avatarUrl = info.avatarUrl ?: if (info.isDirect) hero?.avatarUrl else null,
             lastMessage = preview,
             timestamp = ts,
             unread = info.notificationCount.toInt(),
             isDirect = info.isDirect,
             isInvite = isInvite,
-            inviterName = info.inviter?.let { it.displayName ?: localName(it.userId) },
-            memberCount = info.joinedMembersCount.toInt(),
+            inviterName = info.inviter?.let { nameFor(it.displayName, it.userId) },
+            memberCount = peopleCount(info),
             callActive = info.hasRoomCall,
             inCall = myUserId in info.activeRoomCallParticipants,
         )
@@ -198,7 +200,7 @@ class RustMatrixSession(
 
     private suspend fun loadProfile() {
         runCatching {
-            _profile.value = MyProfile(myUserId, client.displayName().ifBlank { localName(myUserId) }, client.avatarUrl())
+            _profile.value = MyProfile(myUserId, nameFor(client.displayName(), myUserId), client.avatarUrl())
         }
     }
 
@@ -214,6 +216,11 @@ class RustMatrixSession(
 
     // ---- People ------------------------------------------------------------------------------------------------
 
+    /** Server accounts that aren't people: the Everyone room's creator and the server-notices sender. */
+    private val serverAccounts: Set<String> by lazy { setOf("@system:$serverName", "@notices:$serverName") }
+
+    private fun isPerson(userId: String) = userId != myUserId && userId !in serverAccounts
+
     override suspend fun everyone(): List<Person> {
         val alias = "#everyone:$serverName"
         val roomId = runCatching { client.resolveRoomAlias(alias)?.roomId }.getOrNull()
@@ -227,8 +234,8 @@ class RustMatrixSession(
         while (true) {
             val chunk = members.nextChunk(500u) ?: break
             chunk.filter { it.membership is MembershipState.Join }
-                .filter { it.userId != myUserId }
-                .mapTo(people) { Person(it.userId, it.displayName?.takeIf { n -> n.isNotBlank() } ?: localName(it.userId), it.avatarUrl) }
+                .filter { isPerson(it.userId) }
+                .mapTo(people) { Person(it.userId, nameFor(it.displayName, it.userId), it.avatarUrl) }
         }
         return people.distinctBy { it.userId }.sortedBy { it.name.lowercase() }
     }
@@ -238,20 +245,20 @@ class RustMatrixSession(
         synchronized(rooms) { rooms.toList() }.mapNotNull { room ->
             runCatching {
                 val info = room.roomInfo()
-                if (!info.isDirect) null else info.heroes.firstOrNull()?.let { Person(it.userId, it.displayName ?: localName(it.userId), it.avatarUrl) }
+                if (!info.isDirect) null else info.heroes.firstOrNull()?.takeIf { isPerson(it.userId) }?.let { Person(it.userId, nameFor(it.displayName, it.userId), it.avatarUrl) }
             }.getOrNull()
         }.distinctBy { it.userId }.sortedBy { it.name.lowercase() }
 
     override suspend fun searchPeople(term: String): List<Person> {
         if (term.trim().length < 2) return emptyList()
         return client.searchUsers(term.trim(), 30u).results
-            .filter { it.userId != myUserId }
-            .map { Person(it.userId, it.displayName?.takeIf { n -> n.isNotBlank() } ?: localName(it.userId), it.avatarUrl) }
+            .filter { isPerson(it.userId) }
+            .map { Person(it.userId, nameFor(it.displayName, it.userId), it.avatarUrl) }
     }
 
     override suspend fun person(userId: String): Person {
         val p = runCatching { client.getProfile(userId) }.getOrNull()
-        return Person(userId, p?.displayName?.takeIf { it.isNotBlank() } ?: localName(userId), p?.avatarUrl)
+        return Person(userId, nameFor(p?.displayName, userId), p?.avatarUrl)
     }
 
     // ---- Chats -------------------------------------------------------------------------------------------------
@@ -362,7 +369,7 @@ class RustMatrixSession(
         verifier = c
         c.setDelegate(object : SessionVerificationControllerDelegate {
             override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) {
-                verifyName = details.senderProfile.displayName?.takeIf { it.isNotBlank() } ?: localName(details.senderProfile.userId)
+                verifyName = nameFor(details.senderProfile.displayName, details.senderProfile.userId)
                 callScope.launch {
                     runCatching { c.acknowledgeVerificationRequest(details.senderProfile.userId, details.flowId) }
                     _verification.value = VerifyStep.Incoming(details.senderProfile.userId, verifyName)
@@ -476,21 +483,24 @@ class RustMatrixSession(
     private val callScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
 
     // ---- Admin -------------------------------------------------------------------------------------------------
+    // Only the invite part of Synapse's admin API is reachable from phones (see matrix-server's Caddyfile), and
+    // Synapse itself refuses it to anyone who isn't a server admin.
 
-    override suspend fun isAdmin(): Boolean = runCatching {
-        http().get("/_synapse/admin/v1/users/${enc(myUserId)}/admin")["admin"].str() == "true"
-    }.getOrDefault(false)
+    override suspend fun isAdmin(): Boolean = runCatching { http().get("$TOKENS?valid=true"); true }.getOrDefault(false)
 
-    override suspend fun createInvite(days: Int): String {
-        val reply = http().post(
-            "/_synapse/admin/v1/registration_tokens/new",
-            buildJsonObject {
-                put("uses_allowed", 1)
-                put("expiry_time", System.currentTimeMillis() + days * 24L * 3600 * 1000)
-            },
-        )
-        val token = reply["token"].str() ?: error("The server didn't return an invite code")
-        return PeerChatLink.join(serverName, token)
+    override suspend fun invites(): List<Invite> =
+        invitesFrom(http().get(TOKENS), serverName).sortedBy { it.expiresAt ?: Long.MAX_VALUE }
+
+    override suspend fun createInvite(days: Int): Invite {
+        val reply = http().post("$TOKENS/new", buildJsonObject {
+            put("uses_allowed", 1)
+            put("expiry_time", System.currentTimeMillis() + days * 24L * 3600 * 1000)
+        })
+        return inviteFrom(reply, serverName) ?: error("The server didn't return an invite code")
+    }
+
+    override suspend fun cancelInvite(code: String) {
+        http().delete("$TOKENS/${enc(code)}")
     }
 
     // ---- Privacy & security ------------------------------------------------------------------------------------
@@ -563,6 +573,56 @@ class RustMatrixSession(
 
     companion object {
         const val EVERYONE_NAME = "Everyone"
+        private const val TOKENS = "/_synapse/admin/v1/registration_tokens"
+
+        /** Synapse's registration-token list as invites. */
+        fun invitesFrom(reply: JsonObject, server: String): List<Invite> =
+            (reply["registration_tokens"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let { o -> inviteFrom(o, server) } }
+
+        fun inviteFrom(o: JsonObject, server: String): Invite? {
+            val code = o["token"].str() ?: return null
+            return Invite(
+                code = code,
+                link = PeerChatLink.join(server, code),
+                expiresAt = o["expiry_time"].str()?.toLongOrNull(),
+                usesAllowed = o["uses_allowed"].str()?.toIntOrNull(),
+                used = (o["completed"].str()?.toIntOrNull() ?: 0) + (o["pending"].str()?.toIntOrNull() ?: 0),
+            )
+        }
+
+        /** The server's Everyone room (#everyone:server). It has no name of its own, so the SDK would make one up. */
+        fun isEveryoneRoom(info: RoomInfo) = info.canonicalAlias?.substringBefore(':') == "#everyone"
+
+        /** The name to show for a room. */
+        fun nameOf(info: RoomInfo): String? {
+            if (isEveryoneRoom(info)) return EVERYONE_NAME
+            info.rawName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            // No name of its own: name it after the people in it, the way PeerChat shows their names.
+            val names = info.heroes.filterNot { it.userId.startsWith("@system:") || it.userId.startsWith("@notices:") }
+                .map { nameFor(it.displayName, it.userId) }
+            return when (names.size) {
+                0 -> info.displayName
+                1 -> names[0]
+                2 -> "${names[0]} and ${names[1]}"
+                else -> names.take(2).joinToString(", ") + " and " + (if (names.size == 3) names[2] else "${names.size - 2} others")
+            }
+        }
+
+        /**
+         * The name to show for a person. A new account's starting name is its hidden username ("mary-smith-k3f9"),
+         * which can linger in rooms it joined before choosing a name; show "Mary Smith" instead of that.
+         */
+        fun nameFor(displayName: String?, userId: String): String {
+            val n = displayName?.trim().orEmpty()
+            val local = userId.removePrefix("@").substringBefore(':')
+            return if (n.isEmpty() || n == local || n == userId) localName(userId) else n
+        }
+
+        /** People in a room, not counting the server's own System account that created the Everyone room. */
+        fun peopleCount(info: RoomInfo): Int {
+            val system = if (isEveryoneRoom(info)) info.creators.orEmpty().count { it.startsWith("@system:") } else 0
+            return (info.joinedMembersCount.toInt() - system).coerceAtLeast(0)
+        }
 
         /** "@mary-smith-k3f9:server" -> "Mary Smith", used only when a person has no display name yet. */
         fun localName(userId: String): String =
