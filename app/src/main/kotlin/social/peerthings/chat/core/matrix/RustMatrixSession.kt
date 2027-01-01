@@ -483,7 +483,7 @@ class RustMatrixSession(
     private val callScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
 
     // ---- Admin -------------------------------------------------------------------------------------------------
-    // Only the invite part of Synapse's admin API is reachable from phones (see matrix-server's Caddyfile), and
+    // Only the invite part of Synapse's admin API is reachable from phones (see the Caddyfile that matrix-node's server/mx.py writes), and
     // Synapse itself refuses it to anyone who isn't a server admin.
 
     override suspend fun isAdmin(): Boolean = runCatching { http().get("$TOKENS?valid=true"); true }.getOrDefault(false)

@@ -89,7 +89,7 @@ made in `matrix-panel` (Sign-up page), or in the app by a **server admin**:
 - Sign-up itself is opened and closed only in the panel. While it's locked the panel deletes every invite within about
   30 seconds; the app notices and tells the admin to ask for sign-up to be opened.
 - The app reaches Synapse's `/_synapse/admin/v1/registration_tokens` for this, so that one path must be published (it is
-  in `matrix-server`'s Caddyfile). Synapse refuses it to anyone who isn't a server admin, which is also how the app
+  in the Caddyfile from `matrix-node/server`). Synapse refuses it to anyone who isn't a server admin, which is also how the app
   decides whether to show the Admin section.
 
 A person's **My code** in the People tab is not an invite: it only holds their account, so someone already on the
@@ -162,7 +162,7 @@ can start calls.
    requests to it and it checks that the caller is in the room. Keep its legacy route public at
    `https://livekit.example.org/livekit/jwt`, which the Element Call inside PeerChat uses. Follow its
    `docs/deployment.md` ("Supporting older clients" included). A complete working setup (compose file, registration,
-   `matrix_rtc` transports, LiveKit webhook) is in `plabx-tools/matrix-server`.
+   `matrix_rtc` transports, LiveKit webhook) is in `plabx-tools/matrix-node/server`.
 3. **Tell the app where calls go**: add `rtc_foci` to `https://chat.example.org/.well-known/matrix/client`:
    ```json
    {
